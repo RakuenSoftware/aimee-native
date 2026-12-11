@@ -6,7 +6,7 @@
 //! `/v1/chat/completions` with `native_bank_id` while keeping memory outside the chat prompt.
 
 use crate::Config;
-use crate::primitive::{Primitive, fetch};
+use crate::primitive::{Primitive, fetch_with_store, validate_store};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ pub struct RadianceServeOptions {
     pub radiance_url: String,
     pub default_model: Option<String>,
     pub limit_tokens: u32,
+    pub store: String,
 }
 
 /// Deterministic bank ID and revision string from `(model, sorted record versions)`.
@@ -180,6 +181,7 @@ pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<
         (64..=8192).contains(&opts.limit_tokens),
         "limit_tokens must be between 64 and 8192"
     );
+    validate_store(&opts.store)?;
     let server = Server::http(&opts.listen)
         .map_err(|e| anyhow::anyhow!("failed to bind {}: {e}", opts.listen))?;
     let http = Client::builder()
@@ -191,8 +193,8 @@ pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<
     let opts = Arc::new(opts);
 
     eprintln!(
-        "Aimee Native (Radiance): listening on http://{} -> {}",
-        opts.listen, opts.radiance_url
+        "Aimee Native (Radiance): listening on http://{} -> {} (store={})",
+        opts.listen, opts.radiance_url, opts.store
     );
 
     for request in server.incoming_requests() {
@@ -262,7 +264,7 @@ fn handle_request(
             .unwrap_or_default();
 
         if let Some(task_hint) = extract_task_hint(&body) {
-            let primitive = match fetch(http, conn, &task_hint, opts.limit_tokens) {
+            let primitive = match fetch_with_store(http, conn, &task_hint, opts.limit_tokens, &opts.store) {
                 Ok(p) => p,
                 Err(e) => {
                     req.respond(json_error(503, &format!("Aimee memory authority unavailable: {e}")))?;

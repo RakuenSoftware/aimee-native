@@ -51,30 +51,60 @@ impl Primitive {
     }
 }
 
+pub fn validate_store(store: &str) -> Result<()> {
+    ensure!(
+        matches!(store, "user" | "kb" | "all"),
+        "invalid memory store '{store}' (expected user, kb, or all)"
+    );
+    Ok(())
+}
+
 pub fn fetch(http: &Client, connection: &Config, query: &str, limit_tokens: u32) -> Result<Primitive> {
+    fetch_with_store(http, connection, query, limit_tokens, "user")
+}
+
+pub fn fetch_with_store(
+    http: &Client,
+    connection: &Config,
+    query: &str,
+    limit_tokens: u32,
+    store: &str,
+) -> Result<Primitive> {
     if connection.thinclient_home.is_some() {
         let current = crate::thin_client::open(connection)?;
-        return fetch_with_token(&current.http, &connection.endpoint, &current.token, query, limit_tokens);
+        return fetch_with_token_and_store(&current.http, &connection.endpoint, &current.token, query, limit_tokens, store);
     }
     let token = fs::read_to_string(&connection.token_file)?;
-    fetch_with_token(http, &connection.endpoint, &token, query, limit_tokens)
+    fetch_with_token_and_store(http, &connection.endpoint, &token, query, limit_tokens, store)
 }
 
 pub fn fetch_for_recipient(connection: &Config, query: &str, limit_tokens: u32, recipient: &str) -> Result<Primitive> {
     let current = crate::thin_client::open(connection)?;
     ensure!(current.recipient == recipient, "Aimee enrollment changed; restart the model connection");
-    fetch_with_token(&current.http, &connection.endpoint, &current.token, query, limit_tokens)
+    fetch_with_token_and_store(&current.http, &connection.endpoint, &current.token, query, limit_tokens, "user")
 }
 
 pub fn fetch_with_token(http: &Client, endpoint: &str, token: &str, query: &str, limit_tokens: u32) -> Result<Primitive> {
+    fetch_with_token_and_store(http, endpoint, token, query, limit_tokens, "user")
+}
+
+pub fn fetch_with_token_and_store(
+    http: &Client,
+    endpoint: &str,
+    token: &str,
+    query: &str,
+    limit_tokens: u32,
+    store: &str,
+) -> Result<Primitive> {
     ensure!(!query.trim().is_empty() && query.len() <= 16384, "invalid memory query");
     ensure!((64..=8192).contains(&limit_tokens), "invalid memory budget");
+    validate_store(store)?;
     crate::validate_endpoint(endpoint)?;
     ensure!(!token.trim().is_empty(), "missing enrolled Aimee credential");
     let response = http.post(format!("{}/v1/native/primitive", endpoint.trim_end_matches('/')))
         .bearer_auth(token.trim())
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&serde_json::json!({"task_hint": query, "limit_tokens": limit_tokens, "store": "user"}))?)
+        .body(serde_json::to_vec(&serde_json::json!({"task_hint": query, "limit_tokens": limit_tokens, "store": store}))?)
         .send()?
         .error_for_status()?;
     ensure!(response.content_length().is_none_or(|length| length <= 1 << 20), "memory primitive exceeds limit");
@@ -102,5 +132,14 @@ mod tests {
         let mut duplicate = p.clone();
         duplicate.records.push(duplicate.records[0].clone());
         assert!(duplicate.validate().is_err());
+    }
+
+    #[test]
+    fn validates_store_selector() {
+        assert!(validate_store("user").is_ok());
+        assert!(validate_store("kb").is_ok());
+        assert!(validate_store("all").is_ok());
+        assert!(validate_store("").is_err());
+        assert!(validate_store("other").is_err());
     }
 }

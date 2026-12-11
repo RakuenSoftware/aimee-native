@@ -130,8 +130,7 @@ sudo install -m 0755 target/release/aimee-native /usr/local/bin/aimee-native
 2. On the Radiance host (`.252`), enroll the thin client and connect `aimee-native`:
 
 ```bash
-aimee remote set https://<aimee-host>:8743
-aimee remote enroll <invitation-code>
+aimee remote set https://<aimee-host>:8743 <bearer_token>
 aimee remote status
 
 sudo mkdir -p -m 0700 /var/lib/aimee-native
@@ -148,13 +147,15 @@ Wants=network-online.target radiance.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/aimee-native --root /var/lib/aimee-native serve-radiance --listen 0.0.0.0:8001 --radiance-url http://127.0.0.1:8000 --model qwen4-unbound-iq6r
+ExecStart=/usr/local/bin/aimee-native --root /var/lib/aimee-native serve-radiance --listen 0.0.0.0:8001 --radiance-url http://127.0.0.1:8000 --model qwen4-unbound-iq6r --store all
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`--store` controls which Aimee memory store `/v1/native/primitive` queries: `all` (default — merges personal + general/peer KB memory, degrading cleanly to personal-only when no peer KB is attached), `user` (personal only), or `kb` (general/shared KB only).
 
 Enable once enrolled:
 
