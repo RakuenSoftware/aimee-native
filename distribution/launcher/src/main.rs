@@ -96,6 +96,9 @@ enum Action {
         model: Option<String>,
         #[arg(long, default_value_t = 1024)]
         limit_tokens: u32,
+        /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
+        #[arg(long, default_value = "all")]
+        store: String,
     },
     /// Restore the preceding installed release; does not downgrade memory.
     Rollback,
@@ -548,6 +551,7 @@ fn run() -> Result<()> {
             radiance_url,
             model,
             limit_tokens,
+            store,
         } => {
             let config_path = root.join("config.json");
             let connection: native::Config = serde_json::from_slice(
@@ -560,6 +564,7 @@ fn run() -> Result<()> {
                     radiance_url,
                     default_model: model,
                     limit_tokens,
+                    store,
                 },
             );
         }
