@@ -18,6 +18,7 @@ matching source and notices. Model weights and the GPU runtime are supplied sepa
 ## Documentation
 
 - [Install, enroll, configure and operate a model](docs/usage.md)
+- [Qwen4 native memory with Radiance (`serve-radiance`)](docs/radiance-qwen4.md)
 - [Aimee v1.0.2 compatibility and protocol](docs/aimee-compatibility.md)
 - [Build and test from source](docs/development.md)
 - [Documentation map](docs/README.md)
