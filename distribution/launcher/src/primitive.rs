@@ -26,6 +26,9 @@ pub struct SourceRecord {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Primitive {
     pub schema: u32,
+    /// Optional prioritized persona + role instructions (first up to 4k tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     pub records: Vec<SourceRecord>,
 }
 
@@ -70,12 +73,42 @@ pub fn fetch_with_store(
     limit_tokens: u32,
     store: &str,
 ) -> Result<Primitive> {
+    fetch_with_store_and_context(http, connection, query, limit_tokens, store, None, None)
+}
+
+pub fn fetch_with_store_and_context(
+    http: &Client,
+    connection: &Config,
+    query: &str,
+    limit_tokens: u32,
+    store: &str,
+    persona: Option<&str>,
+    role: Option<&str>,
+) -> Result<Primitive> {
     if connection.thinclient_home.is_some() {
         let current = crate::thin_client::open(connection)?;
-        return fetch_with_token_and_store(&current.http, &connection.endpoint, &current.token, query, limit_tokens, store);
+        return fetch_with_token_store_and_context(
+            &current.http,
+            &connection.endpoint,
+            &current.token,
+            query,
+            limit_tokens,
+            store,
+            persona,
+            role,
+        );
     }
     let token = fs::read_to_string(&connection.token_file)?;
-    fetch_with_token_and_store(http, &connection.endpoint, &token, query, limit_tokens, store)
+    fetch_with_token_store_and_context(
+        http,
+        &connection.endpoint,
+        &token,
+        query,
+        limit_tokens,
+        store,
+        persona,
+        role,
+    )
 }
 
 /// Fetch session-baseline native memory (`session_start: true`) when a turn-specific
@@ -86,26 +119,41 @@ pub fn fetch_baseline_with_store(
     limit_tokens: u32,
     store: &str,
 ) -> Result<Primitive> {
+    fetch_baseline_with_store_and_context(http, connection, limit_tokens, store, None, None)
+}
+
+pub fn fetch_baseline_with_store_and_context(
+    http: &Client,
+    connection: &Config,
+    limit_tokens: u32,
+    store: &str,
+    persona: Option<&str>,
+    role: Option<&str>,
+) -> Result<Primitive> {
+    let mut payload = serde_json::json!({
+        "session_start": true,
+        "limit_tokens": limit_tokens,
+        "store": store,
+    });
+    if let Some(p) = persona.filter(|s| !s.trim().is_empty()) {
+        payload["persona"] = serde_json::Value::String(p.trim().to_string());
+    }
+    if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
+        payload["role"] = serde_json::Value::String(r.trim().to_string());
+    }
     if connection.thinclient_home.is_some() {
         let current = crate::thin_client::open(connection)?;
         return fetch_payload(
             &current.http,
             &connection.endpoint,
             &current.token,
-            serde_json::json!({"session_start": true, "limit_tokens": limit_tokens, "store": store}),
+            payload,
             limit_tokens,
             store,
         );
     }
     let token = fs::read_to_string(&connection.token_file)?;
-    fetch_payload(
-        http,
-        &connection.endpoint,
-        &token,
-        serde_json::json!({"session_start": true, "limit_tokens": limit_tokens, "store": store}),
-        limit_tokens,
-        store,
-    )
+    fetch_payload(http, &connection.endpoint, &token, payload, limit_tokens, store)
 }
 
 pub fn fetch_for_recipient(connection: &Config, query: &str, limit_tokens: u32, recipient: &str) -> Result<Primitive> {
@@ -126,15 +174,32 @@ pub fn fetch_with_token_and_store(
     limit_tokens: u32,
     store: &str,
 ) -> Result<Primitive> {
+    fetch_with_token_store_and_context(http, endpoint, token, query, limit_tokens, store, None, None)
+}
+
+pub fn fetch_with_token_store_and_context(
+    http: &Client,
+    endpoint: &str,
+    token: &str,
+    query: &str,
+    limit_tokens: u32,
+    store: &str,
+    persona: Option<&str>,
+    role: Option<&str>,
+) -> Result<Primitive> {
     ensure!(!query.trim().is_empty() && query.len() <= 16384, "invalid memory query");
-    fetch_payload(
-        http,
-        endpoint,
-        token,
-        serde_json::json!({"task_hint": query, "limit_tokens": limit_tokens, "store": store}),
-        limit_tokens,
-        store,
-    )
+    let mut payload = serde_json::json!({
+        "task_hint": query,
+        "limit_tokens": limit_tokens,
+        "store": store,
+    });
+    if let Some(p) = persona.filter(|s| !s.trim().is_empty()) {
+        payload["persona"] = serde_json::Value::String(p.trim().to_string());
+    }
+    if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
+        payload["role"] = serde_json::Value::String(r.trim().to_string());
+    }
+    fetch_payload(http, endpoint, token, payload, limit_tokens, store)
 }
 
 fn fetch_payload(

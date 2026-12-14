@@ -94,7 +94,7 @@ enum Action {
         radiance_url: String,
         #[arg(long)]
         model: Option<String>,
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 6144)]
         limit_tokens: u32,
         /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
         #[arg(long, default_value = "all")]
