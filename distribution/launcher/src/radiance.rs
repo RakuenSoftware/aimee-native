@@ -124,13 +124,69 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-#[derive(Default)]
+/// Maximum number of warm native banks retained concurrently per model before
+/// evicting the least-recently-used bank. Keeping multiple banks warm avoids
+/// prepare/delete thrashing when concurrent sessions or helper/classifier turns
+/// alternate between distinct memory sets on the same model.
+pub const MAX_WARM_BANKS_PER_MODEL: usize = 8;
+
 pub struct BankState {
-    /// Active prepared bank ID per model.
-    active_by_model: HashMap<String, String>,
+    /// Warm prepared bank IDs per model, ordered from least-recently-used (front)
+    /// to most-recently-used (back).
+    warm_by_model: HashMap<String, Vec<String>>,
+    max_warm_per_model: usize,
 }
 
-/// Ensure Radiance has `bank_id` prepared for `model`, evicting any superseded bank for `model`.
+impl Default for BankState {
+    fn default() -> Self {
+        Self::with_capacity(MAX_WARM_BANKS_PER_MODEL)
+    }
+}
+
+impl BankState {
+    pub fn with_capacity(max_warm_per_model: usize) -> Self {
+        Self {
+            warm_by_model: HashMap::new(),
+            max_warm_per_model: max_warm_per_model.max(1),
+        }
+    }
+
+    fn contains(&self, model: &str, bank_id: &str) -> bool {
+        self.warm_by_model
+            .get(model)
+            .is_some_and(|banks| banks.iter().any(|id| id == bank_id))
+    }
+
+    fn touch(&mut self, model: &str, bank_id: &str) {
+        if let Some(banks) = self.warm_by_model.get_mut(model)
+            && let Some(pos) = banks.iter().position(|id| id == bank_id)
+        {
+            let id = banks.remove(pos);
+            banks.push(id);
+        }
+    }
+
+    fn remove(&mut self, model: &str, bank_id: &str) {
+        if let Some(banks) = self.warm_by_model.get_mut(model) {
+            banks.retain(|id| id != bank_id);
+        }
+    }
+
+    /// Record `bank_id` as most-recently-used for `model`, returning any evicted LRU bank IDs.
+    fn record_and_evict(&mut self, model: &str, bank_id: String) -> Vec<String> {
+        let banks = self.warm_by_model.entry(model.to_string()).or_default();
+        banks.retain(|id| id != &bank_id);
+        banks.push(bank_id);
+        let mut evicted = Vec::new();
+        while banks.len() > self.max_warm_per_model {
+            evicted.push(banks.remove(0));
+        }
+        evicted
+    }
+}
+
+/// Ensure Radiance has `bank_id` prepared for `model`, retaining up to
+/// `max_warm_per_model` warm banks in LRU order before evicting the oldest bank.
 pub fn sync_bank_with_radiance(
     http: &Client,
     radiance_url: &str,
@@ -140,24 +196,14 @@ pub fn sync_bank_with_radiance(
 ) -> Result<Option<String>> {
     let base = radiance_url.trim_end_matches('/');
     if primitive.records.is_empty() {
-        let prev = state.lock().unwrap().active_by_model.remove(model);
-        if let Some(old_id) = prev {
-            let _ = http
-                .post(format!("{base}/v1/native/banks/delete"))
-                .json(&json!({"model": model, "id": old_id}))
-                .send();
-        }
+        // Do not evict warm banks for `model`: other concurrent sessions or
+        // turns on the same model may still be using them.
         return Ok(None);
     }
 
     let (bank_id, revision) = compute_bank_identity(model, primitive);
-    let already_active = state
-        .lock()
-        .unwrap()
-        .active_by_model
-        .get(model)
-        .is_some_and(|cur| cur == &bank_id);
-    if already_active {
+    let already_warm = state.lock().unwrap().contains(model, &bank_id);
+    if already_warm {
         // Verify Radiance still holds the bank (e.g. after a Radiance restart or eviction).
         let still_present = http
             .get(format!("{base}/v1/native/banks?model={model}"))
@@ -173,8 +219,10 @@ pub fn sync_bank_with_radiance(
             })
             .unwrap_or(false);
         if still_present {
+            state.lock().unwrap().touch(model, &bank_id);
             return Ok(Some(bank_id));
         }
+        state.lock().unwrap().remove(model, &bank_id);
     }
 
     let text = format_memory_text(primitive);
@@ -201,14 +249,8 @@ pub fn sync_bank_with_radiance(
         text.len()
     );
 
-    let prev = state
-        .lock()
-        .unwrap()
-        .active_by_model
-        .insert(model.to_string(), bank_id.clone());
-    if let Some(old_id) = prev
-        && old_id != bank_id
-    {
+    let evicted = state.lock().unwrap().record_and_evict(model, bank_id.clone());
+    for old_id in evicted {
         let _ = http
             .post(format!("{base}/v1/native/banks/delete"))
             .json(&json!({"model": model, "id": old_id}))
@@ -434,5 +476,153 @@ mod tests {
     fn formats_memory_records_cleanly() {
         let txt = format_memory_text(&sample_primitive("1"));
         assert_eq!(txt, "- Project codename is ORION-7742.");
+    }
+
+    #[derive(Default)]
+    struct MockRadianceState {
+        banks: Vec<String>,
+        prepares: Vec<String>,
+        deletes: Vec<String>,
+    }
+
+    fn spawn_mock_radiance() -> (String, Arc<Mutex<MockRadianceState>>) {
+        let server = Server::http("127.0.0.1:0").expect("bind mock radiance");
+        let addr = server.server_addr().to_ip().expect("tcp addr");
+        let url = format!("http://{addr}");
+        let mock_state = Arc::new(Mutex::new(MockRadianceState::default()));
+        let state_bg = mock_state.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let path = req.url().to_string();
+                let method = req.method().clone();
+                if method == Method::Get && path.starts_with("/v1/native/banks") {
+                    let list: Vec<Value> = state_bg
+                        .lock()
+                        .unwrap()
+                        .banks
+                        .iter()
+                        .map(|id| json!({"id": id}))
+                        .collect();
+                    let body = serde_json::to_vec(&json!({"banks": list})).unwrap();
+                    let _ = req.respond(Response::from_data(body));
+                } else if method == Method::Post && path == "/v1/native/banks" {
+                    let mut raw = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut raw);
+                    let v: Value = serde_json::from_slice(&raw).unwrap();
+                    let id = v["id"].as_str().unwrap().to_string();
+                    let mut st = state_bg.lock().unwrap();
+                    st.prepares.push(id.clone());
+                    if !st.banks.contains(&id) {
+                        st.banks.push(id);
+                    }
+                    let _ = req.respond(Response::from_string("{\"ok\":true}"));
+                } else if method == Method::Post && path == "/v1/native/banks/delete" {
+                    let mut raw = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut raw);
+                    let v: Value = serde_json::from_slice(&raw).unwrap();
+                    let id = v["id"].as_str().unwrap().to_string();
+                    let mut st = state_bg.lock().unwrap();
+                    st.deletes.push(id.clone());
+                    st.banks.retain(|b| b != &id);
+                    let _ = req.respond(Response::from_string("{\"ok\":true}"));
+                } else {
+                    let _ = req.respond(Response::empty(404));
+                }
+            }
+        });
+        (url, mock_state)
+    }
+
+    #[test]
+    fn alternating_banks_stay_warm_without_thrashing() {
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(4));
+        let p1 = sample_primitive("1");
+        let p2 = sample_primitive("2");
+
+        let id1 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
+            .unwrap()
+            .unwrap();
+        let id2 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p2)
+            .unwrap()
+            .unwrap();
+        // Alternating back and forth should hit warm banks with zero extra prepares or deletes.
+        assert_eq!(
+            sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
+                .unwrap()
+                .as_deref(),
+            Some(id1.as_str())
+        );
+        assert_eq!(
+            sync_bank_with_radiance(&http, &url, &state, "qwen4", &p2)
+                .unwrap()
+                .as_deref(),
+            Some(id2.as_str())
+        );
+
+        let st = mock.lock().unwrap();
+        assert_eq!(st.prepares, vec![id1.clone(), id2.clone()]);
+        assert!(st.deletes.is_empty());
+        assert_eq!(st.banks, vec![id1, id2]);
+    }
+
+    #[test]
+    fn lru_evicts_least_recently_used_bank_when_capacity_exceeded() {
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(2));
+        let p1 = sample_primitive("1");
+        let p2 = sample_primitive("2");
+        let p3 = sample_primitive("3");
+
+        let id1 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
+            .unwrap()
+            .unwrap();
+        let id2 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p2)
+            .unwrap()
+            .unwrap();
+        // Touch id1 so id2 becomes least-recently-used.
+        sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1).unwrap();
+        // Preparing id3 should evict id2 (LRU), keeping id1 and id3 warm.
+        let id3 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p3)
+            .unwrap()
+            .unwrap();
+
+        let st = mock.lock().unwrap();
+        assert_eq!(st.deletes, vec![id2]);
+        assert_eq!(st.banks, vec![id1, id3]);
+    }
+
+    #[test]
+    fn empty_recall_does_not_evict_warm_banks() {
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(4));
+        let p1 = sample_primitive("1");
+        let empty = Primitive {
+            schema: 1,
+            records: Vec::new(),
+        };
+
+        let id1 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sync_bank_with_radiance(&http, &url, &state, "qwen4", &empty).unwrap(),
+            None
+        );
+        // Bank id1 should still be warm without re-preparing.
+        assert_eq!(
+            sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
+                .unwrap()
+                .as_deref(),
+            Some(id1.as_str())
+        );
+
+        let st = mock.lock().unwrap();
+        assert_eq!(st.prepares, vec![id1.clone()]);
+        assert!(st.deletes.is_empty());
+        assert_eq!(st.banks, vec![id1]);
     }
 }
