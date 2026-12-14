@@ -6,7 +6,9 @@
 //! `/v1/chat/completions` with `native_bank_id` while keeping memory outside the chat prompt.
 
 use crate::Config;
-use crate::primitive::{Primitive, fetch_baseline_with_store, fetch_with_store, validate_store};
+use crate::primitive::{
+    Primitive, fetch_baseline_with_store_and_context, fetch_with_store_and_context, validate_store,
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -26,7 +28,7 @@ pub struct RadianceServeOptions {
     pub store: String,
 }
 
-/// Deterministic bank ID and revision string from `(model, sorted record versions)`.
+/// Deterministic bank ID and revision string from `(model, optional instructions, sorted record versions)`.
 pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, String) {
     let mut keys: Vec<String> = primitive
         .records
@@ -43,16 +45,25 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
     hasher.update(b"\n");
+    if let Some(instr) = primitive.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        hasher.update(b"instructions:");
+        hasher.update(instr.as_bytes());
+        hasher.update(b"\n");
+    }
     hasher.update(rev_joined.as_bytes());
     let digest = hex::encode(hasher.finalize());
     (format!("aimee-{}", &digest[..24]), format!("sha256:{}", &digest[..16]))
 }
 
-/// Render Aimee records into canonical text for Radiance's native-bank prefill.
+/// Render prioritized persona/role instructions (first up to 4k tokens) followed
+/// by Aimee memory records into canonical text for Radiance's native-bank prefill.
 pub fn format_memory_text(primitive: &Primitive) -> String {
     let mut out = String::new();
-    for (i, rec) in primitive.records.iter().enumerate() {
-        if i > 0 {
+    if let Some(instr) = primitive.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(instr);
+    }
+    for rec in &primitive.records {
+        if !out.is_empty() {
             out.push('\n');
         }
         out.push_str("- ");
@@ -195,7 +206,11 @@ pub fn sync_bank_with_radiance(
     primitive: &Primitive,
 ) -> Result<Option<String>> {
     let base = radiance_url.trim_end_matches('/');
-    if primitive.records.is_empty() {
+    let has_instructions = primitive
+        .instructions
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if primitive.records.is_empty() && !has_instructions {
         // Do not evict warm banks for `model`: other concurrent sessions or
         // turns on the same model may still be using them.
         return Ok(None);
@@ -330,6 +345,21 @@ fn handle_request(
     }
 
     if *req.method() == Method::Post && (path == "/v1/chat/completions" || path == "/chat/completions") {
+        let mut req_persona: Option<String> = None;
+        let mut req_role: Option<String> = None;
+        for h in req.headers() {
+            if h.field.equiv("X-Aimee-Persona") {
+                let v = h.value.as_str().trim();
+                if !v.is_empty() {
+                    req_persona = Some(v.to_string());
+                }
+            } else if h.field.equiv("X-Aimee-Role") {
+                let v = h.value.as_str().trim();
+                if !v.is_empty() {
+                    req_role = Some(v.to_string());
+                }
+            }
+        }
         let mut raw = Vec::new();
         req.as_reader().take(64 * 1024 * 1024).read_to_end(&mut raw)?;
         let mut body: Value = match serde_json::from_slice(&raw) {
@@ -348,7 +378,15 @@ fn handle_request(
             .unwrap_or_default();
 
         let mut primitive = if let Some(task_hint) = extract_task_hint(&body) {
-            match fetch_with_store(http, conn, &task_hint, opts.limit_tokens, &opts.store) {
+            match fetch_with_store_and_context(
+                http,
+                conn,
+                &task_hint,
+                opts.limit_tokens,
+                &opts.store,
+                req_persona.as_deref(),
+                req_role.as_deref(),
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     req.respond(json_error(503, &format!("Aimee memory authority unavailable: {e}")))?;
@@ -356,12 +394,26 @@ fn handle_request(
                 }
             }
         } else {
-            Primitive { schema: 1, records: Vec::new() }
+            Primitive {
+                schema: 1,
+                instructions: None,
+                records: Vec::new(),
+            }
         };
 
         if primitive.records.is_empty() {
-            match fetch_baseline_with_store(http, conn, opts.limit_tokens, &opts.store) {
-                Ok(baseline) if !baseline.records.is_empty() => {
+            match fetch_baseline_with_store_and_context(
+                http,
+                conn,
+                opts.limit_tokens,
+                &opts.store,
+                req_persona.as_deref(),
+                req_role.as_deref(),
+            ) {
+                Ok(mut baseline) if !baseline.records.is_empty() || baseline.instructions.is_some() => {
+                    if baseline.instructions.is_none() {
+                        baseline.instructions = primitive.instructions.take();
+                    }
                     primitive = baseline;
                 }
                 Ok(_) => {}
@@ -415,6 +467,7 @@ mod tests {
     fn sample_primitive(rev: &str) -> Primitive {
         Primitive {
             schema: 1,
+            instructions: None,
             records: vec![SourceRecord {
                 id: 7,
                 content: "Project codename is ORION-7742.".into(),
@@ -602,6 +655,7 @@ mod tests {
         let p1 = sample_primitive("1");
         let empty = Primitive {
             schema: 1,
+            instructions: None,
             records: Vec::new(),
         };
 
@@ -624,5 +678,30 @@ mod tests {
         assert_eq!(st.prepares, vec![id1.clone()]);
         assert!(st.deletes.is_empty());
         assert_eq!(st.banks, vec![id1]);
+    }
+
+    #[test]
+    fn instructions_lead_bank_text_and_change_bank_identity() {
+        let mut p1 = sample_primitive("1");
+        let (id_plain, _) = compute_bank_identity("qwen4", &p1);
+        p1.instructions = Some("## Persona\nEngineer instructions".into());
+        let (id_with_instr, _) = compute_bank_identity("qwen4", &p1);
+        assert_ne!(id_plain, id_with_instr);
+        let text = format_memory_text(&p1);
+        assert!(text.starts_with("## Persona\nEngineer instructions\n- Project codename"));
+
+        // Instructions alone (without memory records) still prepare a warm bank.
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(4));
+        let instr_only = Primitive {
+            schema: 1,
+            instructions: Some("## Persona\nEngineer".into()),
+            records: Vec::new(),
+        };
+        let id = sync_bank_with_radiance(&http, &url, &state, "qwen4", &instr_only)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mock.lock().unwrap().banks, vec![id]);
     }
 }

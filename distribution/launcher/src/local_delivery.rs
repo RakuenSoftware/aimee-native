@@ -212,7 +212,7 @@ pathlib.Path(a.output).mkdir();root=pathlib.Path(a.output)
             content:format!("fact {id}"),version:SourceVersion {schema_version:1,
             owner_id:"00000000-0000-0000-0000-000000000001".into(),
             record_id:id.to_string(),record_revision:"1".into()}}).collect();
-        (connection, settings, primitive::Primitive {schema:1,records})
+        (connection, settings, primitive::Primitive {schema:1,instructions:None,records})
     }
 
     #[test]
