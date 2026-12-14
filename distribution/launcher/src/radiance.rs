@@ -6,7 +6,7 @@
 //! `/v1/chat/completions` with `native_bank_id` while keeping memory outside the chat prompt.
 
 use crate::Config;
-use crate::primitive::{Primitive, fetch_with_store, validate_store};
+use crate::primitive::{Primitive, fetch_baseline_with_store, fetch_with_store, validate_store};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -61,34 +61,53 @@ pub fn format_memory_text(primitive: &Primitive) -> String {
     out
 }
 
-/// Extract the latest user turn as `task_hint` from an OpenAI chat request body.
+const MAX_TASK_HINT_BYTES: usize = 1024;
+
+fn extract_message_text(msg: &Value) -> Option<String> {
+    match msg.get("content") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(truncate_utf8(s.trim(), MAX_TASK_HINT_BYTES)),
+        Some(Value::Array(parts)) => {
+            let mut acc = String::new();
+            for part in parts {
+                if part.get("type").and_then(|v| v.as_str()) == Some("text")
+                    && let Some(t) = part.get("text").and_then(|v| v.as_str())
+                {
+                    if !acc.is_empty() {
+                        acc.push('\n');
+                    }
+                    acc.push_str(t);
+                }
+            }
+            if !acc.trim().is_empty() {
+                Some(truncate_utf8(acc.trim(), MAX_TASK_HINT_BYTES))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract a `task_hint` from an OpenAI chat request body.
+/// Prefers the latest non-empty `user` message; falls back to the latest non-empty
+/// `assistant`, `tool`, or `system` message when a compacted tool-use loop has no
+/// `role: "user"` messages left in the window.
 pub fn extract_task_hint(body: &Value) -> Option<String> {
     let msgs = body.get("messages")?.as_array()?;
     for msg in msgs.iter().rev() {
-        if msg.get("role").and_then(|v| v.as_str()) != Some("user") {
-            continue;
+        if msg.get("role").and_then(|v| v.as_str()) == Some("user")
+            && let Some(hint) = extract_message_text(msg)
+        {
+            return Some(hint);
         }
-        match msg.get("content") {
-            Some(Value::String(s)) if !s.trim().is_empty() => {
-                return Some(truncate_utf8(s.trim(), 16000));
+    }
+    for fallback_role in ["assistant", "tool", "system"] {
+        for msg in msgs.iter().rev() {
+            if msg.get("role").and_then(|v| v.as_str()) == Some(fallback_role)
+                && let Some(hint) = extract_message_text(msg)
+            {
+                return Some(hint);
             }
-            Some(Value::Array(parts)) => {
-                let mut acc = String::new();
-                for part in parts {
-                    if part.get("type").and_then(|v| v.as_str()) == Some("text")
-                        && let Some(t) = part.get("text").and_then(|v| v.as_str())
-                    {
-                        if !acc.is_empty() {
-                            acc.push('\n');
-                        }
-                        acc.push_str(t);
-                    }
-                }
-                if !acc.trim().is_empty() {
-                    return Some(truncate_utf8(acc.trim(), 16000));
-                }
-            }
-            _ => {}
         }
     }
     None
@@ -139,7 +158,23 @@ pub fn sync_bank_with_radiance(
         .get(model)
         .is_some_and(|cur| cur == &bank_id);
     if already_active {
-        return Ok(Some(bank_id));
+        // Verify Radiance still holds the bank (e.g. after a Radiance restart or eviction).
+        let still_present = http
+            .get(format!("{base}/v1/native/banks?model={model}"))
+            .send()
+            .ok()
+            .and_then(|r| r.json::<Value>().ok())
+            .and_then(|v| {
+                v.get("banks")?
+                    .as_array()?
+                    .iter()
+                    .find(|b| b.get("id").and_then(|id| id.as_str()) == Some(bank_id.as_str()))
+                    .map(|_| true)
+            })
+            .unwrap_or(false);
+        if still_present {
+            return Ok(Some(bank_id));
+        }
     }
 
     let text = format_memory_text(primitive);
@@ -157,6 +192,13 @@ pub fn sync_bank_with_radiance(
         resp.status().is_success(),
         "Radiance /v1/native/banks failed: HTTP {}",
         resp.status()
+    );
+    eprintln!(
+        "Aimee Native (Radiance): prepared bank {} (model={}, records={}, bytes={})",
+        bank_id,
+        model,
+        primitive.records.len(),
+        text.len()
     );
 
     let prev = state
@@ -247,7 +289,7 @@ fn handle_request(
 
     if *req.method() == Method::Post && (path == "/v1/chat/completions" || path == "/chat/completions") {
         let mut raw = Vec::new();
-        req.as_reader().take(4 * 1024 * 1024).read_to_end(&mut raw)?;
+        req.as_reader().take(64 * 1024 * 1024).read_to_end(&mut raw)?;
         let mut body: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(e) => {
@@ -263,25 +305,40 @@ fn handle_request(
             .or_else(|| opts.default_model.clone())
             .unwrap_or_default();
 
-        if let Some(task_hint) = extract_task_hint(&body) {
-            let primitive = match fetch_with_store(http, conn, &task_hint, opts.limit_tokens, &opts.store) {
+        let mut primitive = if let Some(task_hint) = extract_task_hint(&body) {
+            match fetch_with_store(http, conn, &task_hint, opts.limit_tokens, &opts.store) {
                 Ok(p) => p,
                 Err(e) => {
                     req.respond(json_error(503, &format!("Aimee memory authority unavailable: {e}")))?;
                     return Ok(());
                 }
-            };
-            match sync_bank_with_radiance(http, base, state, &model, &primitive) {
-                Ok(Some(bank_id)) => {
-                    if let Some(obj) = body.as_object_mut() {
-                        obj.insert("native_bank_id".to_string(), Value::String(bank_id));
-                    }
+            }
+        } else {
+            Primitive { schema: 1, records: Vec::new() }
+        };
+
+        if primitive.records.is_empty() {
+            match fetch_baseline_with_store(http, conn, opts.limit_tokens, &opts.store) {
+                Ok(baseline) if !baseline.records.is_empty() => {
+                    primitive = baseline;
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(e) => {
-                    req.respond(json_error(502, &format!("Radiance native-bank prepare failed: {e}")))?;
-                    return Ok(());
+                    eprintln!("Aimee Native (Radiance) baseline recall fallback failed: {e:#}");
                 }
+            }
+        }
+
+        match sync_bank_with_radiance(http, base, state, &model, &primitive) {
+            Ok(Some(bank_id)) => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("native_bank_id".to_string(), Value::String(bank_id));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                req.respond(json_error(502, &format!("Radiance native-bank prepare failed: {e}")))?;
+                return Ok(());
             }
         }
 
@@ -349,6 +406,28 @@ mod tests {
         assert_eq!(extract_task_hint(&s).as_deref(), Some("What is my codename?"));
         let a = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Part A"}, {"type": "text", "text": "Part B"}]}]});
         assert_eq!(extract_task_hint(&a).as_deref(), Some("Part A\nPart B"));
+    }
+
+    #[test]
+    fn extracts_task_hint_from_compacted_tool_loop_without_user_role() {
+        let compacted = json!({
+            "messages": [
+                {"role": "system", "content": "[Prior conversation compacted] Wild Arms 2 retail parity"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "exit_code: 0"}
+            ]
+        });
+        assert_eq!(extract_task_hint(&compacted).as_deref(), Some("exit_code: 0"));
+        let sys_only = json!({
+            "messages": [
+                {"role": "system", "content": "Goal: Wild Arms 2 retail parity"},
+                {"role": "assistant", "content": null}
+            ]
+        });
+        assert_eq!(
+            extract_task_hint(&sys_only).as_deref(),
+            Some("Goal: Wild Arms 2 retail parity")
+        );
     }
 
     #[test]

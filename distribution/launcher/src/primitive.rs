@@ -78,6 +78,36 @@ pub fn fetch_with_store(
     fetch_with_token_and_store(http, &connection.endpoint, &token, query, limit_tokens, store)
 }
 
+/// Fetch session-baseline native memory (`session_start: true`) when a turn-specific
+/// lexical hint has no matches (e.g., short tool outputs or compacted tool loops).
+pub fn fetch_baseline_with_store(
+    http: &Client,
+    connection: &Config,
+    limit_tokens: u32,
+    store: &str,
+) -> Result<Primitive> {
+    if connection.thinclient_home.is_some() {
+        let current = crate::thin_client::open(connection)?;
+        return fetch_payload(
+            &current.http,
+            &connection.endpoint,
+            &current.token,
+            serde_json::json!({"session_start": true, "limit_tokens": limit_tokens, "store": store}),
+            limit_tokens,
+            store,
+        );
+    }
+    let token = fs::read_to_string(&connection.token_file)?;
+    fetch_payload(
+        http,
+        &connection.endpoint,
+        &token,
+        serde_json::json!({"session_start": true, "limit_tokens": limit_tokens, "store": store}),
+        limit_tokens,
+        store,
+    )
+}
+
 pub fn fetch_for_recipient(connection: &Config, query: &str, limit_tokens: u32, recipient: &str) -> Result<Primitive> {
     let current = crate::thin_client::open(connection)?;
     ensure!(current.recipient == recipient, "Aimee enrollment changed; restart the model connection");
@@ -97,6 +127,24 @@ pub fn fetch_with_token_and_store(
     store: &str,
 ) -> Result<Primitive> {
     ensure!(!query.trim().is_empty() && query.len() <= 16384, "invalid memory query");
+    fetch_payload(
+        http,
+        endpoint,
+        token,
+        serde_json::json!({"task_hint": query, "limit_tokens": limit_tokens, "store": store}),
+        limit_tokens,
+        store,
+    )
+}
+
+fn fetch_payload(
+    http: &Client,
+    endpoint: &str,
+    token: &str,
+    payload: serde_json::Value,
+    limit_tokens: u32,
+    store: &str,
+) -> Result<Primitive> {
     ensure!((64..=8192).contains(&limit_tokens), "invalid memory budget");
     validate_store(store)?;
     crate::validate_endpoint(endpoint)?;
@@ -104,7 +152,7 @@ pub fn fetch_with_token_and_store(
     let response = http.post(format!("{}/v1/native/primitive", endpoint.trim_end_matches('/')))
         .bearer_auth(token.trim())
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&serde_json::json!({"task_hint": query, "limit_tokens": limit_tokens, "store": store}))?)
+        .body(serde_json::to_vec(&payload)?)
         .send()?
         .error_for_status()?;
     ensure!(response.content_length().is_none_or(|length| length <= 1 << 20), "memory primitive exceeds limit");
