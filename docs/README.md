@@ -5,6 +5,7 @@
 | Need | Guide |
 |---|---|
 | Install a model plugin, enroll, serve and call it | [Usage and operations](usage.md) |
+| Run Qwen4 native memory with Radiance (`serve-radiance`) | [Radiance + Qwen4 guide](radiance-qwen4.md) |
 | Understand the Aimee release/API boundary | [Aimee compatibility](aimee-compatibility.md) |
 | Build, test and reproduce validation | [Development](development.md) |
 | Inspect rebuilt CUDA artifacts and GPU execution | [RTX 5080 validation](validation/aimee-5080-20261103.md) |
