@@ -1,18 +1,29 @@
-# Security reports
+# Security
 
 Report suspected vulnerabilities privately through
 [GitHub private vulnerability reporting](https://github.com/RakuenSoftware/aimee-native/security/advisories/new).
-Repository administrators must enable that channel before public release.
-If it is unavailable, contact a repository maintainer privately; do not post
-credentials, private memory or an exploit containing confidential data publicly.
+If that channel is unavailable, contact a repository maintainer directly. Never
+post credentials, enrolled client keys, bearer tokens, private memory, or a
+confidential exploit in a public issue.
 
-The latest released version is the target for fixes. Release candidates and
-research fixtures have only the validation scope recorded with them. Aimee
-owns authentication, authorization and scoped source publication; this runtime
-consumes the released projection. Information already delivered to a model host
-cannot be protected from that host by local grant checks or packaging.
+## Scope and trust boundary
 
-Include the affected version or commit, runtime/model profile, reproduction
-steps and expected versus observed behavior. Use synthetic records and redact
-credentials. Model weights and production memory are unnecessary for most
-boundary reports.
+Fixes target the latest released version. Release candidates and research
+fixtures carry only the validation scope recorded with them.
+
+Aimee owns authentication, authorization, and scoped source release. Aimee
+Native consumes the released projection on the inference host and fails closed
+on denial or outage. Once Aimee delivers data to a model host, local code
+cannot hide it from a compromised host, and revoking a client stops future
+requests without retracting bytes already delivered.
+
+## What to include in a report
+
+- **Affected version or commit** and the engine subcommand (`serve`,
+  `serve-radiance`, `serve-llamacpp`, `serve-sglang`, `serve-mlx`,
+  `serve-strata`, or `serve-basalt`).
+- **Runtime and model profile** (OS, engine version, hardware if relevant).
+- **Reproduction steps** with synthetic records and redacted diagnostics, plus
+  expected versus observed behavior.
+
+Model weights and production memory are unnecessary for most boundary reports.
