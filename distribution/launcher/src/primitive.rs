@@ -157,9 +157,61 @@ pub fn fetch_baseline_with_store_and_context(
 }
 
 pub fn fetch_for_recipient(connection: &Config, query: &str, limit_tokens: u32, recipient: &str) -> Result<Primitive> {
+    fetch_for_recipient_with_options(connection, query, limit_tokens, recipient, "user", None, None)
+}
+
+pub fn fetch_for_recipient_with_options(
+    connection: &Config,
+    query: &str,
+    limit_tokens: u32,
+    recipient: &str,
+    store: &str,
+    persona: Option<&str>,
+    role: Option<&str>,
+) -> Result<Primitive> {
     let current = crate::thin_client::open(connection)?;
     ensure!(current.recipient == recipient, "Aimee enrollment changed; restart the model connection");
-    fetch_with_token_and_store(&current.http, &connection.endpoint, &current.token, query, limit_tokens, "user")
+    fetch_with_token_store_and_context(
+        &current.http,
+        &connection.endpoint,
+        &current.token,
+        query,
+        limit_tokens,
+        store,
+        persona,
+        role,
+    )
+}
+
+pub fn fetch_baseline_for_recipient_with_options(
+    connection: &Config,
+    limit_tokens: u32,
+    recipient: &str,
+    store: &str,
+    persona: Option<&str>,
+    role: Option<&str>,
+) -> Result<Primitive> {
+    let current = crate::thin_client::open(connection)?;
+    ensure!(current.recipient == recipient, "Aimee enrollment changed; restart the model connection");
+    let mut payload = serde_json::json!({
+        "session_start": true,
+        "limit_tokens": limit_tokens,
+        "store": store,
+    });
+    if let Some(p) = persona.filter(|s| !s.trim().is_empty()) {
+        payload["persona"] = serde_json::Value::String(p.trim().to_string());
+    }
+    if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
+        payload["role"] = serde_json::Value::String(r.trim().to_string());
+    }
+    fetch_payload(
+        &current.http,
+        &connection.endpoint,
+        &current.token,
+        payload,
+        limit_tokens,
+        store,
+    )
 }
 
 pub fn fetch_with_token(http: &Client, endpoint: &str, token: &str, query: &str, limit_tokens: u32) -> Result<Primitive> {

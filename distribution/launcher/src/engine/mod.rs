@@ -1,0 +1,384 @@
+//! Shared inference-engine interface and Aimee memory-selection helpers.
+//!
+//! All engine backends (vLLM, Radiance, and future engines) implement
+//! [`InferenceEngine`] and share the same Aimee primitive fetch, baseline
+//! fallback, task-hint extraction, and memory-policy validation logic.
+
+pub mod radiance;
+pub mod vllm;
+
+use crate::Config;
+use crate::primitive::{
+    Primitive, fetch_baseline_for_recipient_with_options, fetch_baseline_with_store_and_context,
+    fetch_for_recipient_with_options, fetch_with_store_and_context, validate_store,
+};
+use anyhow::{Result, ensure};
+use clap::Args;
+use reqwest::blocking::Client;
+use serde_json::Value;
+use std::path::PathBuf;
+
+/// Canonical model adapters supported by Aimee Native across all inference engines.
+pub const SUPPORTED_MODELS: &[&str] = &[
+    "gemma4-e2b",
+    "gemma4-e4b",
+    "gemma4-12b",
+    "gemma4-26b",
+    "qwen3-8-27b",
+    "qwen4-35b-a3b",
+];
+
+pub const MAX_TASK_HINT_BYTES: usize = 1024;
+pub const MIN_MEMORY_TOKENS: u32 = 64;
+pub const MAX_MEMORY_TOKENS: u32 = 8192;
+
+/// Validated Aimee memory-fetch policy shared across all engines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryPolicy {
+    pub store: String,
+    pub limit_tokens: u32,
+}
+
+impl MemoryPolicy {
+    pub fn new(store: impl Into<String>, limit_tokens: u32) -> Result<Self> {
+        let policy = Self {
+            store: store.into(),
+            limit_tokens,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (MIN_MEMORY_TOKENS..=MAX_MEMORY_TOKENS).contains(&self.limit_tokens),
+            "limit_tokens must be between {} and {}",
+            MIN_MEMORY_TOKENS,
+            MAX_MEMORY_TOKENS
+        );
+        validate_store(&self.store)?;
+        Ok(())
+    }
+}
+
+/// Per-request memory selection context extracted from an incoming chat/completion turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryContext<'a> {
+    pub query: Option<&'a str>,
+    pub persona: Option<&'a str>,
+    pub role: Option<&'a str>,
+}
+
+/// Shared CLI arguments for launching the Radiance engine bridge.
+#[derive(Clone, Debug, Args)]
+pub struct RadianceArgs {
+    #[arg(long, default_value = "127.0.0.1:8001")]
+    pub listen: String,
+    #[arg(long, default_value = "http://127.0.0.1:8000")]
+    pub radiance_url: String,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long, default_value_t = 6144)]
+    pub limit_tokens: u32,
+    /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
+    #[arg(long, default_value = "all")]
+    pub store: String,
+}
+
+/// Shared CLI arguments for launching the vLLM engine.
+#[derive(Clone, Debug, Args)]
+pub struct VllmArgs {
+    #[arg(long)]
+    pub config: PathBuf,
+    /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
+    #[arg(long)]
+    pub store: Option<String>,
+    /// Maximum memory tokens requested from Aimee /v1/native/primitive (64..=8192).
+    #[arg(long)]
+    pub limit_tokens: Option<u32>,
+}
+
+/// Standard interface implemented by every inference engine backend.
+///
+/// Adding a new inference engine requires implementing this trait in
+/// `engine/<name>.rs` without duplicating Aimee authority checks, memory
+/// selection, or client CLI plumbing.
+pub trait InferenceEngine {
+    /// Stable engine identifier (e.g. `"vllm"`, `"radiance"`).
+    fn name(&self) -> &'static str;
+
+    /// Validate engine options before opening credentials or binding sockets.
+    fn validate(&self) -> Result<()>;
+
+    /// Start serving requests against the enrolled Aimee connection.
+    fn serve(&self, connection: Config) -> Result<()>;
+}
+
+/// Validate and run any [`InferenceEngine`] implementation.
+pub fn run<E: InferenceEngine>(engine: &E, connection: Config) -> Result<()> {
+    engine.validate()?;
+    engine.serve(connection)
+}
+
+/// Fetch Aimee-authorized native memory using the shared query + `session_start`
+/// baseline fallback contract.
+///
+/// When `recipient` is `Some`, every request verifies the live thin-client
+/// enrollment still matches the bound recipient identity.
+pub fn fetch_effective_memory(
+    http: &Client,
+    connection: &Config,
+    policy: &MemoryPolicy,
+    ctx: &MemoryContext<'_>,
+    recipient: Option<&str>,
+) -> Result<Primitive> {
+    policy.validate()?;
+    let trimmed_query = ctx.query.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut primitive = if let Some(query) = trimmed_query {
+        if let Some(rec) = recipient {
+            fetch_for_recipient_with_options(
+                connection,
+                query,
+                policy.limit_tokens,
+                rec,
+                &policy.store,
+                ctx.persona,
+                ctx.role,
+            )?
+        } else {
+            fetch_with_store_and_context(
+                http,
+                connection,
+                query,
+                policy.limit_tokens,
+                &policy.store,
+                ctx.persona,
+                ctx.role,
+            )?
+        }
+    } else {
+        Primitive {
+            schema: 1,
+            instructions: None,
+            records: Vec::new(),
+        }
+    };
+
+    if primitive.records.is_empty() {
+        let baseline_res = if let Some(rec) = recipient {
+            fetch_baseline_for_recipient_with_options(
+                connection,
+                policy.limit_tokens,
+                rec,
+                &policy.store,
+                ctx.persona,
+                ctx.role,
+            )
+        } else {
+            fetch_baseline_with_store_and_context(
+                http,
+                connection,
+                policy.limit_tokens,
+                &policy.store,
+                ctx.persona,
+                ctx.role,
+            )
+        };
+        match baseline_res {
+            Ok(mut baseline)
+                if !baseline.records.is_empty() || baseline.instructions.is_some() =>
+            {
+                if baseline.instructions.is_none() {
+                    baseline.instructions = primitive.instructions.take();
+                }
+                primitive = baseline;
+            }
+            Ok(_) => {}
+            Err(_) if trimmed_query.is_some() => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(primitive)
+}
+
+/// Build an ordered fact list placing prioritized persona/role instructions
+/// first, followed by authorized memory records up to `max_items`.
+pub fn format_memory_facts(primitive: &Primitive, max_items: usize) -> Vec<&str> {
+    let mut facts = Vec::new();
+    if max_items == 0 {
+        return facts;
+    }
+    if let Some(instr) = primitive
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        facts.push(instr);
+    }
+    for rec in &primitive.records {
+        if facts.len() >= max_items {
+            break;
+        }
+        facts.push(rec.content.as_str());
+    }
+    facts
+}
+
+/// Render prioritized persona/role instructions followed by bulleted Aimee
+/// memory records into canonical text for native-bank prefill.
+pub fn format_memory_text(primitive: &Primitive) -> String {
+    let mut out = String::new();
+    if let Some(instr) = primitive
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(instr);
+    }
+    for rec in &primitive.records {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("- ");
+        out.push_str(rec.content.trim());
+    }
+    out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn extract_message_text(msg: &Value) -> Option<String> {
+    match msg.get("content") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            Some(truncate_utf8(s.trim(), MAX_TASK_HINT_BYTES))
+        }
+        Some(Value::Array(parts)) => {
+            let mut acc = String::new();
+            for part in parts {
+                if part.get("type").and_then(|v| v.as_str()) == Some("text")
+                    && let Some(t) = part.get("text").and_then(|v| v.as_str())
+                {
+                    if !acc.is_empty() {
+                        acc.push('\n');
+                    }
+                    acc.push_str(t);
+                }
+            }
+            if !acc.trim().is_empty() {
+                Some(truncate_utf8(acc.trim(), MAX_TASK_HINT_BYTES))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract a bounded `task_hint` from an OpenAI chat/completion request body.
+///
+/// Prefers the latest non-empty `user` message; falls back to `assistant`,
+/// `tool`, or `system` for compacted tool-use loops, and finally `prompt`.
+pub fn extract_task_hint(body: &Value) -> Option<String> {
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for msg in msgs.iter().rev() {
+            if msg.get("role").and_then(|v| v.as_str()) == Some("user")
+                && let Some(hint) = extract_message_text(msg)
+            {
+                return Some(hint);
+            }
+        }
+        for fallback_role in ["assistant", "tool", "system"] {
+            for msg in msgs.iter().rev() {
+                if msg.get("role").and_then(|v| v.as_str()) == Some(fallback_role)
+                    && let Some(hint) = extract_message_text(msg)
+                {
+                    return Some(hint);
+                }
+            }
+        }
+    }
+    body.get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8(s, MAX_TASK_HINT_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DummyEngine {
+        valid: bool,
+        served: AtomicBool,
+    }
+
+    impl InferenceEngine for DummyEngine {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+        fn validate(&self) -> Result<()> {
+            ensure!(self.valid, "invalid dummy engine");
+            Ok(())
+        }
+        fn serve(&self, _connection: Config) -> Result<()> {
+            self.served.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn dummy_config() -> Config {
+        Config {
+            schema: 1,
+            endpoint: "https://example.invalid:8743".into(),
+            token_file: PathBuf::from("/tmp/unused"),
+            memory_root: PathBuf::from("/tmp/unused-mem"),
+            ca_file: None,
+            client_identity: None,
+            connect_address: None,
+            thinclient_home: None,
+        }
+    }
+
+    #[test]
+    fn engine_run_validates_before_serving() {
+        let bad = DummyEngine {
+            valid: false,
+            served: AtomicBool::new(false),
+        };
+        assert!(run(&bad, dummy_config()).is_err());
+        assert!(!bad.served.load(Ordering::SeqCst));
+
+        let good = DummyEngine {
+            valid: true,
+            served: AtomicBool::new(false),
+        };
+        assert_eq!(good.name(), "dummy");
+        run(&good, dummy_config()).unwrap();
+        assert!(good.served.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn memory_policy_enforces_store_and_token_bounds() {
+        assert!(MemoryPolicy::new("all", 1024).is_ok());
+        assert!(MemoryPolicy::new("user", 64).is_ok());
+        assert!(MemoryPolicy::new("kb", 8192).is_ok());
+        assert!(MemoryPolicy::new("invalid", 1024).is_err());
+        assert!(MemoryPolicy::new("all", 32).is_err());
+        assert!(MemoryPolicy::new("all", 16384).is_err());
+    }
+}

@@ -24,7 +24,7 @@ class DedicatedAdapterTests(unittest.TestCase):
         return ModelAdapter({"adapter": name, "library": os.environ["AIMEE_STORE_LIBRARY"], "model": str(root)})
 
     def test_cross_model_selection_fails(self):
-        names = ("gemma4-12b", "gemma4-26b", "qwen3-8-27b")
+        names = ("gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b", "qwen3-8-27b", "qwen4-35b-a3b")
         for name in names:
             self.assertEqual(self.adapter(name).description["adapter"], name)
             for other in names:
@@ -33,7 +33,7 @@ class DedicatedAdapterTests(unittest.TestCase):
                         self.adapter(name, other)
 
     def test_real_rust_positions_handle_mixed_requests_and_padding(self):
-        for name in ("gemma4-12b", "gemma4-26b", "qwen3-8-27b"):
+        for name in ("gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b", "qwen3-8-27b", "qwen4-35b-a3b"):
             adapter = self.adapter(name)
             original = torch.tensor([0, 1, 20, 0])
             metadata = NS(aimee_ids=["native", "text"], query_start_loc=torch.tensor([0, 2, 3]))

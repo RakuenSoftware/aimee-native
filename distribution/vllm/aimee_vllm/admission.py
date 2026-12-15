@@ -126,12 +126,22 @@ class NativeAdmission:
         if selector:
             try:
                 from .selection import select
+                persona=None;role=None
+                for hk,hv in scope.get('headers',[]):
+                    lk=hk.lower()
+                    if lk==b'x-aimee-persona':
+                        v=hv.decode('utf-8',errors='ignore').strip()
+                        if v:persona=v
+                    elif lk==b'x-aimee-role':
+                        v=hv.decode('utf-8',errors='ignore').strip()
+                        if v:role=v
+                call_args=(selector,body,persona,role) if (persona is not None or role is not None) else (selector,body)
                 stages=getattr(self,'stages',None)
                 if stages is None:
-                    selected=await select(selector,body)
+                    selected=await select(*call_args)
                 else:
                     with stages.measure('selection_rpc'):
-                        selected=await select(selector,body)
+                        selected=await select(*call_args)
                 if selected['catalog_digest']!=self.catalog_digest:
                     raise RuntimeError('selection/catalogue mismatch')
                 publication=selected['publication']

@@ -13,10 +13,10 @@ import subprocess
 import tempfile
 import zipfile
 
-MODELS = {"gemma4-12b":"aimee_gemma4_12b", "gemma4-26b":"aimee_gemma4_26b", "qwen3-8-27b":"aimee_qwen3_8_27b", "gemma4-e2b":"aimee_gemma4_e2b", "gemma4-e4b":"aimee_gemma4_e4b"}
+MODELS = {"gemma4-12b":"aimee_gemma4_12b", "gemma4-26b":"aimee_gemma4_26b", "qwen3-8-27b":"aimee_qwen3_8_27b", "qwen4-35b-a3b":"aimee_qwen4_35b_a3b", "gemma4-e2b":"aimee_gemma4_e2b", "gemma4-e4b":"aimee_gemma4_e4b"}
 
 
-def audit(root, models=("gemma4-12b","gemma4-26b","qwen3-8-27b")):
+def audit(root, models=("gemma4-e2b","gemma4-e4b","gemma4-12b","gemma4-26b","qwen3-8-27b","qwen4-35b-a3b")):
     selected={name:MODELS[name] for name in models}
     reports=[]
     owned=set()
@@ -94,5 +94,5 @@ def audit(root, models=("gemma4-12b","gemma4-26b","qwen3-8-27b")):
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--wheels',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--models',nargs='+',choices=MODELS,default=['gemma4-12b','gemma4-26b','qwen3-8-27b']);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--wheels',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--models',nargs='+',choices=MODELS,default=list(MODELS));a=p.parse_args()
     report=audit(a.wheels,a.models);a.output.write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report))

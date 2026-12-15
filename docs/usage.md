@@ -40,13 +40,14 @@ This offline command assumes all other dependencies are already installed.
 Source builders use [development](development.md). Do not infer a public package
 index release from a package name, candidate wheel or source version.
 
-| Model | Package / command | Recorded GGUF profile |
-|---|---|---|
-| Gemma4 E2B | `aimee-gemma4-e2b` | UD-Q4_K_XL |
-| Gemma4 E4B | `aimee-gemma4-e4b` | UD-Q4_K_XL |
-| Gemma4 12B | `aimee-gemma4-12b` | UD-Q4_K_XL |
-| Gemma4 26B A4B | `aimee-gemma4-26b` | Q3_K_M |
-| Qwen 3.8 27B | `aimee-qwen3-8-27b` | Q4_K_M, text-only |
+| Model | Package / command | Recorded GGUF profile | Backends |
+|---|---|---|---|
+| Gemma4 E2B | `aimee-gemma4-e2b` | UD-Q4_K_XL | vLLM, Radiance |
+| Gemma4 E4B | `aimee-gemma4-e4b` | UD-Q4_K_XL | vLLM, Radiance |
+| Gemma4 12B | `aimee-gemma4-12b` | UD-Q4_K_XL | vLLM, Radiance |
+| Gemma4 26B A4B | `aimee-gemma4-26b` | Q3_K_M | vLLM, Radiance |
+| Qwen 3.8 27B | `aimee-qwen3-8-27b` | Q4_K_M, text-only | vLLM, Radiance |
+| Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | IQ6R (Radiance) / BF16 or FP8 (vLLM) | vLLM, Radiance |
 
 One serving instance selects one adapter. Every model package pins the same
 shared-runtime version for its release. Model and native-bank checkpoints,
@@ -157,7 +158,14 @@ Supply a nonempty `VLLM_API_KEY` through the environment or a private service
 environment file. Then run:
 
 ```sh
-aimee-gemma4-12b --root /absolute/path/to/instance serve --config ./serving.json
+aimee-gemma4-12b --root /absolute/path/to/instance serve --config ./serving.json --store all --limit-tokens 1024
+```
+
+To serve the same enrolled model through Radiance instead of vLLM, use `serve-radiance` (see [Radiance all-model guide](radiance.md)):
+
+```sh
+aimee-gemma4-12b --root /absolute/path/to/instance serve-radiance \
+  --listen 127.0.0.1:8001 --radiance-url http://127.0.0.1:8000 --model gemma4-12b --store all
 ```
 
 The managed service binds loopback. Use a normal authenticated OpenAI-compatible

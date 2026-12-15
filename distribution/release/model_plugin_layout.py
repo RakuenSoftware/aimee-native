@@ -4,7 +4,7 @@ from pathlib import Path
 COMMON_MODULES = (
     'preparation', 'runtime_ops', 'control', 'stream_completion', 'selection',
     'gguf_loader', 'admission', 'backend', 'binary_kernel', 'cache',
-    'cache_identity', 'cli', 'state', 'store', 'worker', 'compatibility',
+    'cache_identity', 'cli', 'engines', 'state', 'store', 'worker', 'compatibility',
     'precision', 'telemetry', 'model_adapter', 'capture_session', 'hybrid',
     'capture', 'attention_capture',
 )
@@ -50,8 +50,6 @@ def shared_source(origin: Path, module: str) -> str:
             raise RuntimeError('serving library differs from installed model adapter')
 ''' + body[end:]
     if module == 'cli':
-        body = body.replace("    if len(sys.argv)>1 and sys.argv[1] in ('connect-aimee','serve'):",
-                            "    arguments = sys.argv[1:]\n    if arguments[:1] == ['--root']:\n        arguments = arguments[2:]\n    if arguments[:1] and arguments[0] in ('connect-aimee','serve'):")
         body = body.replace('    from ._model import BOUND_ADAPTER, PLUGIN_NAME',
                             '    from ._model import selected_binding\n    binding = selected_binding()\n    BOUND_ADAPTER, PLUGIN_NAME = binding["adapter"], binding["python_module"]')
         body = body.replace('        from ._model import BOUND_ADAPTER',
@@ -59,8 +57,8 @@ def shared_source(origin: Path, module: str) -> str:
         body = body.replace('    from ._model import BOUND_ADAPTER',
                             '    from ._model import selected_binding\n    binding = selected_binding()\n    BOUND_ADAPTER = binding["adapter"]')
         body = body.replace('str(Path(__file__).parent / "native/libaimee_native.so")', 'binding["library"]')
-        body = body.replace("str(Path(__file__).parent/'native/adapter.json')", "binding['contract']")
-        body = body.replace('if config.get("adapter") not in ("gemma4-12b", "gemma4-26b", "qwen3-8-27b"):',
+        body = body.replace("Path(__file__).parent / 'native/adapter.json'", "Path(binding['contract'])")
+        body = body.replace('if config.get("adapter") not in SUPPORTED_MODELS:',
                             'if config.get("adapter") != BOUND_ADAPTER:')
     return body
 

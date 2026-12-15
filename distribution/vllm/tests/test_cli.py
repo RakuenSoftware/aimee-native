@@ -113,3 +113,19 @@ class CliTests(unittest.TestCase):
             path.write_text(json.dumps(dict(base,serve={'v2_model_runner':True})))
             _,env=command(path)
             self.assertEqual(env['VLLM_USE_V2_MODEL_RUNNER'],'1')
+
+    def test_all_six_supported_model_adapters_are_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=pathlib.Path(tmp)/'serving.json'
+            for adapter in ('gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b','qwen3-8-27b','qwen4-35b-a3b'):
+                cfg={'adapter':adapter,'model':'/models/'+adapter,'library':'/lib/native.so',
+                     'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024}
+                if adapter.startswith('qwen'):
+                    cfg.update({'enable_hybrid_native':True,'model_revision':'a'*40})
+                path.write_text(json.dumps(cfg))
+                args,_=command(path)
+                self.assertEqual(args[:3],['vllm','serve','/models/'+adapter])
+            path.write_text(json.dumps({'adapter':'unknown-model','model':'/models/x','library':'/lib/native.so',
+                                        'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024}))
+            with self.assertRaisesRegex(ValueError,'dedicated model plugin'):
+                command(path)

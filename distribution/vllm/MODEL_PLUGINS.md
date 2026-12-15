@@ -5,9 +5,9 @@
 > renamed AGPL source builds require fresh qualification.
 
 
-Five model-specific plugins use exactly the same `aimee-native-runtime` version;
-installing a plugin installs that dependency. The two small-model plugins are
-0.3.3 release candidates, with the qualified hardware scope described below.
+Six model-specific plugins use exactly the same `aimee-native-runtime` version;
+installing a plugin installs that dependency. Each plugin supports both vLLM
+(`serve`) and Radiance (`serve-radiance`) over the same Aimee mTLS enrollment.
 Install the plugin for your model:
 
 | Model | Installable package | Command |
@@ -15,6 +15,7 @@ Install the plugin for your model:
 | Gemma4 12B | `aimee-gemma4-12b` | `aimee-gemma4-12b` |
 | Gemma4 26B A4B | `aimee-gemma4-26b` | `aimee-gemma4-26b` |
 | Qwen 3.8 27B | `aimee-qwen3-8-27b` | `aimee-qwen3-8-27b` |
+| Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | `aimee-qwen4-35b-a3b` |
 | Gemma4 E2B | `aimee-gemma4-e2b` | `aimee-gemma4-e2b` |
 | Gemma4 E4B | `aimee-gemma4-e4b` | `aimee-gemma4-e4b` |
 
@@ -91,10 +92,9 @@ than defining model geometry or manipulating stock rotary caches. Common Python
 code exists only where vLLM/Torch/Triton require framework integration; Cython
 compilation does not count as a Rust implementation.
 
-Build all five with `distribution/release/build-model-plugins.py`. For the full
-set, pass `--models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b`
-to the finalizer and wheel auditor. Their default selection preserves the original
-three-model release workflow. The private builder needs a
+Build all six with `distribution/release/build-model-plugins.py`. The finalizer
+and wheel auditor default to all six models (`gemma4-e2b`, `gemma4-e4b`,
+`gemma4-12b`, `gemma4-26b`, `qwen3-8-27b`, `qwen4-35b-a3b`). The private builder needs a
 pinned complete Rust source snapshot, its lockfile/native bridge, Cython and the
 C++ toolchain. Clients need the resulting wheel and supported vLLM runtime.
 

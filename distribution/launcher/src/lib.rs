@@ -14,11 +14,12 @@ use std::{
 
 pub mod broker;
 pub mod delivery;
+pub mod engine;
 pub mod local_delivery;
 pub mod local_publisher;
 pub mod primitive;
 pub mod model_broker;
-pub mod radiance;
+pub use engine::radiance;
 pub mod thin_client;
 pub mod runtime;
 

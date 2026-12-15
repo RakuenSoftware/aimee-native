@@ -6,7 +6,7 @@ from email.parser import BytesParser
 import zipfile
 
 
-def finalize(wheels,dependency,output,build_tag='2',notices=None,models=('gemma4-12b','gemma4-26b','qwen3-8-27b')):
+def finalize(wheels,dependency,output,build_tag='2',notices=None,models=('gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b','qwen3-8-27b','qwen4-35b-a3b')):
     output.mkdir(parents=True,exist_ok=False)
     dependency_bytes=dependency.read_bytes()
     with zipfile.ZipFile(dependency) as z:
@@ -66,4 +66,4 @@ def finalize(wheels,dependency,output,build_tag='2',notices=None,models=('gemma4
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--wheels',type=Path,required=True);p.add_argument('--dependency',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--notices',type=Path);p.add_argument('--models',nargs='+',default=['gemma4-12b','gemma4-26b','qwen3-8-27b']);a=p.parse_args();finalize(a.wheels,a.dependency,a.output,notices=a.notices,models=a.models)
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--wheels',type=Path,required=True);p.add_argument('--dependency',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--notices',type=Path);p.add_argument('--models',nargs='+',default=['gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b','qwen3-8-27b','qwen4-35b-a3b']);a=p.parse_args();finalize(a.wheels,a.dependency,a.output,notices=a.notices,models=a.models)
