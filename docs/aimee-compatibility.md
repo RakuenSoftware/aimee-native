@@ -1,85 +1,101 @@
 # Aimee release and protocol compatibility
 
-The current application target is [Aimee v1.0.2](https://github.com/RakuenSoftware/aimee/releases/tag/v1.0.2),
-commit `204d4e55828993a7683cb2610fb4165e44cabb9f`, checked as the latest
-published application release on 2026-11-03. The machine-readable target is
+The pinned application target is
+[Aimee v1.0.2](https://github.com/RakuenSoftware/aimee/releases/tag/v1.0.2)
+(commit `204d4e55828993a7683cb2610fb4165e44cabb9f`, verified latest on
+2026-11-03). The machine-readable pin lives in
 [dependencies/aimee-release.json](../dependencies/aimee-release.json).
-Application, plugin, vLLM, Torch and model-checkpoint versions are independent.
-[The .252 validation report](validation/aimee-v1.0.2-20261103.md) records 27
-passing real-application checks, all five installed bindings and CPU coverage.
-[The .253 RTX 5080 follow-up](validation/aimee-5080-20261103.md) records actual
-CUDA execution for the rebuilt artifacts and their precise validation scope.
 
-## Enrolled model runtime
+Aimee, Aimee Native, vLLM, Radiance, `llama.cpp`, SGLang, MLX, Strata, Basalt,
+Torch, and model checkpoints version independently. Live application validation
+against v1.0.2 is recorded in
+[the .252 validation report](validation/aimee-v1.0.2-20261103.md) (27 checks)
+and [the .253 RTX 5080 report](validation/aimee-5080-20261103.md).
 
-The standard Aimee thin client enrolls once. `connect-aimee` reads its existing
-profile, validates credential ownership/modes, establishes mTLS and checks
-`POST /v1/native/primitive`. The plugin stores the profile path, not a copied
-bearer or signing key. The same profile is reopened for subsequent reads.
-An endpoint or enrolled identity change requires reconnecting/restarting the
-serving instance. Token refresh within the same valid identity is read again.
+Aimee **0.4.6** lacks `POST /v1/native/primitive` and cannot serve enrolled
+native-memory clients.
 
-A request is a JSON object:
+## The `/v1/native/primitive` contract
+
+All seven serving backends read an existing enrolled Aimee thin-client profile
+(`remote.conf`, `tls/client.crt`, `tls/client.key`, and `remote-ca.pem` when
+pinned). `connect-aimee` verifies file ownership and owner-only permissions
+(`0600`), establishes mTLS, and checks the endpoint. It stores only the profile
+path; every subsequent turn reopens the live profile. A refreshed token under
+the same identity is picked up automatically. A changed endpoint or client
+identity requires reconnecting and restarting the service.
+
+### Request payload
 
 ```json
-{"task_hint":"the current user question","limit_tokens":1024,"store":"user"}
+{
+  "task_hint": "the current user question",
+  "limit_tokens": 6144,
+  "store": "all"
+}
 ```
 
-The client requires a nonblank query of at most 16,384 bytes and a token budget
-between 64 and 8,192. Normal managed selection currently requests 1,024 tokens.
-The versioned response consumed by Rust is:
+- **`task_hint` or `session_start`:** Standard requests send a nonblank
+  `task_hint` of at most **16,384** bytes (the multi-engine HTTP bridges cap
+  extracted message hints at **1,024** UTF-8 bytes). When a lexical hint
+  returns zero records, the bridge sends `{"session_start": true, ...}` to
+  fetch the session baseline.
+- **`limit_tokens`:** Must be between **64** and **8,192**. Multi-engine
+  bridges default to **6,144** so persona/role instructions and recalled
+  records fit together; signed `v0.3.4` vLLM wheels default to **1,024**.
+- **`store`:** One of `user`, `kb`, or `all`. Current source defaults to `all`
+  (personal plus attached shared KB, degrading to personal-only if no KB is
+  attached); signed `v0.3.4` wheels request `user`.
+- **`persona` and `role` (optional):** Incoming `X-Aimee-Persona` and
+  `X-Aimee-Role` HTTP headers are forwarded into these JSON fields.
+
+### Response payload
 
 ```json
 {
   "schema": 1,
-  "records": [{
-    "id": 7,
-    "content": "An approved synthetic fact.",
-    "version": {
-      "schema_version": 1,
-      "owner_id": "00000000-0000-0000-0000-000000000001",
-      "record_id": "7",
-      "record_revision": "3"
+  "instructions": "Optional prioritized persona and role instructions.",
+  "records": [
+    {
+      "id": 7,
+      "content": "An approved synthetic fact.",
+      "version": {
+        "schema_version": 1,
+        "owner_id": "00000000-0000-0000-0000-000000000001",
+        "record_id": "7",
+        "record_revision": "3"
+      }
     }
-  }]
+  ]
 }
 ```
 
-IDs and revisions come from Aimee. Records must be unique by owner/record ID,
-source versions must match their record, and the bank contains at most 32 records.
-The client bounds the complete response at 1 MiB. Empty selection is valid and
-preserves ordinary text-only model behavior. A malformed response, denied request
-or unavailable source cannot authorize a stale bank. HTTP redirects are refused.
-HTTPS and the enrolled client identity are required. A pinned server certificate
-is consumed with the existing thin-client pin semantics.
+### Enforcement rules
 
-The Rust broker checks source authority again before warm reuse, after cold
-preparation and after activation. Changed source is prepared through the resident
-model while admission is withdrawn. A model host can inspect already delivered
-data; revocation does not retract it. Shared organization memory needs a separate
-core authorization/selection contract and is not enabled by changing `store`.
-
-Aimee 0.4.6 lacks the required endpoint. The 1.0.x application includes it;
-this audit targets the exact v1.0.2 image, rather than assuming that a moving
-`testing` branch or a newer development build has the same contract.
+- **Bounds and uniqueness:** `schema` must equal **1**, `records` holds at most
+  **32** unique `(owner_id, record_id)` entries, each `version.record_id` must
+  match `id`, and the full HTTP response is capped at **1 MiB**.
+- **Transport:** HTTPS with enrolled mTLS identity is required. HTTP redirects
+  are refused. `remote-ca.pem` is enforced with the standard thin-client pin
+  semantics.
+- **Fail closed:** Empty selection is valid and produces ordinary text-only
+  inference. A malformed payload, HTTP denial, or unreachable Aimee server
+  refuses the request rather than reusing a stale bank.
+- **Model-host visibility:** Once Aimee delivers a record to the inference
+  host, that host can inspect it; revoking the client stops future requests but
+  cannot retract bytes already delivered.
 
 ## Legacy Go research dependency
 
-The Go raw-row exporter, restricted module-bus ingress and sparse authorization
-fixtures depend on the historical core revision in
-[aimee-source.json](../dependencies/aimee-source.json). Aimee v1.0.2 has retired
-`modules/memory/readcontract`, `ExportMemoryRows`, `ExportMemoryRowsSelected`
-and the earlier restricted-search API. These tools cannot be rebuilt against
-that modern source merely by changing a version number. They are not the enrolled
-plugin's server interface and must not be deployed as a v1.0.2 policy bridge.
+The Go raw-row exporter, restricted module-bus ingress, and sparse-image
+authorization fixtures target the historical Aimee commit pinned in
+[dependencies/aimee-source.json](../dependencies/aimee-source.json). Aimee
+v1.0.2 retired `modules/memory/readcontract`, `ExportMemoryRows`,
+`ExportMemoryRowsSelected`, and the earlier restricted-search API.
 
-`go.mod` therefore resolves the research dependency from an isolated ignored
-extraction prepared by `scripts/prepare-research-dependency.py`. This consumes
-core source as a dependency without copying its maintained implementation into
-this repository. The sibling checkout is never switched or rewritten. The
-historical dependency archive predates additional APIs and is insufficient.
-Do not use a broad database export, a fabricated restriction receipt or fixture
-approval as a substitute for v1.0.2's authenticated source release.
-
-See [development](development.md) for reproduction and
-[usage](usage.md) for current installation.
+Those Go tools are not part of enrolled serving and must not be deployed as a
+v1.0.2 policy bridge. When you need them for research reproduction, extract
+the pinned `server-go` tree into an ignored workspace with
+`scripts/prepare-research-dependency.py` (see [Development](development.md)).
+Do not switch a modern sibling `../aimee` checkout or copy retired core policy
+code into this repository.
