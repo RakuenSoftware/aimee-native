@@ -15,12 +15,21 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install --profile minimal "$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+        run: rustup toolchain install --profile minimal --component clippy "$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
       - name: Runtime tests without model weights
         run: cargo test --locked --no-default-features
+      - name: Single-adapter isolated feature checks
+        run: |
+          for f in adapter-gemma4-e2b adapter-gemma4-e4b adapter-gemma4-12b adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b; do
+            cargo check --locked --lib --no-default-features --features "vllm-client,$f"
+          done
       - name: Launcher and model client tests
         run: cargo test --manifest-path distribution/launcher/Cargo.toml --locked --features model-plugin-client
+      - name: Launcher Clippy lints
+        run: cargo clippy --manifest-path distribution/launcher/Cargo.toml --locked --all-targets --features model-plugin-client -- -D warnings
       - name: Packaging contracts
         run: python -m unittest discover -s distribution/release -p 'test_*.py' -v
+      - name: Engine, selection, and CLI unit tests
+        run: PYTHONPATH=distribution/vllm:distribution/release python -m unittest -v distribution/vllm/tests/test_engines.py distribution/vllm/tests/test_selection.py distribution/vllm/tests/test_cli.py
       - name: Maintained documentation links
         run: python scripts/validation/docs.py

@@ -92,17 +92,7 @@ fn main() -> Result<()> {
 
     match options.command {
         Action::ConnectAimee { aimee_home } => {
-            let home = aimee_home
-                .or_else(|| std::env::var_os("AIMEE_HOME").map(PathBuf::from))
-                .unwrap_or_else(|| {
-                    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME required"))
-                        .join(".config/aimee");
-                    match std::env::var_os("AIMEE_PROFILE").filter(|value| !value.is_empty()) {
-                        Some(profile) => base.join("profiles").join(profile),
-                        None => base,
-                    }
-                });
-            ensure!(home.is_absolute(), "Aimee home must be absolute");
+            let home = native::thin_client::resolve_aimee_home(aimee_home)?;
             // The shared thin-client reader checks ownership, mode, certificate
             // and endpoint on every request; only this profile path is stored.
             let remote = fs::read_to_string(home.join("remote.conf"))?;

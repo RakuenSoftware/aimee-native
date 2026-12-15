@@ -4,6 +4,7 @@ const SELECTED_ADAPTER_COUNT: usize = cfg!(feature = "adapter-gemma4-12b") as us
     + cfg!(feature = "adapter-qwen4-35b-a3b") as usize
     + cfg!(feature = "adapter-gemma4-e2b") as usize
     + cfg!(feature = "adapter-gemma4-e4b") as usize;
+#[allow(clippy::absurd_extreme_comparisons)]
 const _: () = assert!(
     SELECTED_ADAPTER_COUNT <= 1,
     "A release library contains at most one model adapter"
@@ -129,4 +130,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_profile_and_publish_enforce_gemma4_bindings() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_bytes = std::fs::read("distribution/vllm/tests/model_configs/gemma4-12b.json").unwrap();
+        let tok_bytes = b"{}";
+        std::fs::write(dir.path().join("config.json"), &cfg_bytes).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), tok_bytes).unwrap();
+        let cfg: Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        let versions = json!({"vllm": "0.30.0", "torch": "2.13.0", "triton": "3.7.1"});
+        let weights = "a".repeat(64);
+        let profile = json!({
+            "adapter": "gemma4-12b",
+            "positioning": "native-prefix-absolute-v1",
+            "model_config_sha256": format!("{:x}", Sha256::digest(&cfg_bytes)),
+            "tokenizer_sha256": format!("{:x}", Sha256::digest(tok_bytes)),
+            "weights_sha256": weights,
+            "weight_profile": "UD-Q4_K_XL",
+            "versions": versions,
+        });
+        let req = json!({
+            "config": cfg,
+            "op": "memory_profile",
+            "profile": profile,
+            "model_root": dir.path().to_str().unwrap(),
+            "weights_sha256": "a".repeat(64),
+            "weight_profile": "UD-Q4_K_XL",
+            "versions": versions,
+        });
+        gemma4_12b::request(&req).unwrap();
+        let mut tampered = req.clone();
+        tampered["profile"]["weight_profile"] = json!("Q8_0");
+        assert!(gemma4_12b::request(&tampered).is_err());
+        // Qwen hybrid adapters do not accept stock Gemma memory_profile op.
+        let mut qwen_req = req;
+        qwen_req["config"] = config("qwen4-35b-a3b");
+        assert!(qwen4_35b_a3b::request(&qwen_req).is_err());
+    }
+
+    #[test]
+    fn qwen_hybrid_seed_plan_rejects_aliasing_and_out_of_bounds_for_both_models() {
+        for (name, request) in [
+            ("qwen3-8-27b", qwen3_8_27b::request as fn(&Value) -> anyhow::Result<Value>),
+            ("qwen4-35b-a3b", qwen4_35b_a3b::request),
+        ] {
+            let cfg = config(name);
+            let rows = json!([[false, 0, 3], [true, 0, 1], [true, 40, 2]]);
+            assert_eq!(request(&json!({"config": cfg, "op": "seed_needed", "requests": rows})).unwrap(), json!(true));
+            assert_eq!(request(&json!({"config": cfg, "op": "seed_plan", "requests": rows, "capacity": 4})).unwrap(), json!([1]));
+            assert!(request(&json!({"config": cfg, "op": "seed_plan", "requests": [[true, 0, 1], [true, 0, 1]], "capacity": 4})).is_err());
+            assert!(request(&json!({"config": cfg, "op": "seed_plan", "requests": [[true, 0, 4]], "capacity": 4})).is_err());
+        }
+        // Attention-only Gemma4 rejects recurrent seed_plan op.
+        assert!(gemma4_12b::request(&json!({"config": config("gemma4-12b"), "op": "seed_plan", "requests": [], "capacity": 4})).is_err());
+    }
 }

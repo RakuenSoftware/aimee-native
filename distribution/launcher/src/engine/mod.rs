@@ -8,10 +8,7 @@ pub mod radiance;
 pub mod vllm;
 
 use crate::Config;
-use crate::primitive::{
-    Primitive, fetch_baseline_for_recipient_with_options, fetch_baseline_with_store_and_context,
-    fetch_for_recipient_with_options, fetch_with_store_and_context, validate_store,
-};
+use crate::primitive::{FetchRequest, Primitive, fetch_request, validate_store};
 use anyhow::{Result, ensure};
 use clap::Args;
 use reqwest::blocking::Client;
@@ -136,27 +133,11 @@ pub fn fetch_effective_memory(
     let trimmed_query = ctx.query.map(str::trim).filter(|s| !s.is_empty());
 
     let mut primitive = if let Some(query) = trimmed_query {
-        if let Some(rec) = recipient {
-            fetch_for_recipient_with_options(
-                connection,
-                query,
-                policy.limit_tokens,
-                rec,
-                &policy.store,
-                ctx.persona,
-                ctx.role,
-            )?
-        } else {
-            fetch_with_store_and_context(
-                http,
-                connection,
-                query,
-                policy.limit_tokens,
-                &policy.store,
-                ctx.persona,
-                ctx.role,
-            )?
-        }
+        let mut req = FetchRequest::query(query, policy.limit_tokens, &policy.store);
+        req.persona = ctx.persona;
+        req.role = ctx.role;
+        req.expected_recipient = recipient;
+        fetch_request(http, connection, &req)?
     } else {
         Primitive {
             schema: 1,
@@ -166,26 +147,11 @@ pub fn fetch_effective_memory(
     };
 
     if primitive.records.is_empty() {
-        let baseline_res = if let Some(rec) = recipient {
-            fetch_baseline_for_recipient_with_options(
-                connection,
-                policy.limit_tokens,
-                rec,
-                &policy.store,
-                ctx.persona,
-                ctx.role,
-            )
-        } else {
-            fetch_baseline_with_store_and_context(
-                http,
-                connection,
-                policy.limit_tokens,
-                &policy.store,
-                ctx.persona,
-                ctx.role,
-            )
-        };
-        match baseline_res {
+        let mut req = FetchRequest::baseline(policy.limit_tokens, &policy.store);
+        req.persona = ctx.persona;
+        req.role = ctx.role;
+        req.expected_recipient = recipient;
+        match fetch_request(http, connection, &req) {
             Ok(mut baseline)
                 if !baseline.records.is_empty() || baseline.instructions.is_some() =>
             {

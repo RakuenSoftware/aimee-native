@@ -38,8 +38,12 @@ class CliTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'bound Q4_K_M'):command(path)
 
     def test_hybrid_q4_uses_checksum_bound_loader_with_no_cpu_offload(self):
+        import sys
+        from types import SimpleNamespace
         from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as directory,patch('torch.cuda.get_device_capability',return_value=(11,0)), \
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(get_device_capability=lambda: (11, 0)))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(sys.modules, {'torch': fake_torch}), \
                 patch('aimee_vllm.precision.importlib.metadata.version', return_value='fixture-runtime'):
             path=pathlib.Path(directory)/'config.json'
             config={'adapter':'qwen3-8-27b','model':'model','library':'library','catalog':'catalog','recipient':'fixture',

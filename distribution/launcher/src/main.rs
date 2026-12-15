@@ -94,20 +94,7 @@ enum Action {
     Doctor,
 }
 fn aimee_home(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(home) = explicit.or_else(|| std::env::var_os("AIMEE_HOME").map(PathBuf::from)) {
-        ensure!(home.is_absolute(), "Aimee home must be an absolute path");
-        return Ok(home);
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME or --aimee-home is required")?);
-    let mut path = home.join(".config/aimee");
-    if let Some(profile) = std::env::var_os("AIMEE_PROFILE") {
-        let profile = profile.to_string_lossy();
-        if !profile.trim().is_empty() {
-            ensure!(profile != "." && profile != ".." && !profile.contains('/'), "invalid AIMEE_PROFILE");
-            path = path.join("profiles").join(profile.as_ref());
-        }
-    }
-    Ok(path)
+    native::thin_client::resolve_aimee_home(explicit)
 }
 fn private_aimee_file(path: &std::path::Path) -> Result<Vec<u8>> {
     let mut file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
