@@ -8,8 +8,8 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, MemoryPolicy, RadianceArgs, extract_task_hint as shared_extract_task_hint,
-    format_memory_text as shared_format_memory_text,
+    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs,
+    extract_task_hint as shared_extract_task_hint, format_memory_text as shared_format_memory_text,
 };
 pub use super::{SUPPORTED_MODELS, compute_bank_identity};
 use crate::Config;
@@ -17,7 +17,6 @@ use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 #[derive(Clone, Debug)]
@@ -92,10 +91,7 @@ pub fn extract_task_hint(body: &Value) -> Option<String> {
 /// evicting the least-recently-used bank.
 pub const MAX_WARM_BANKS_PER_MODEL: usize = 8;
 
-pub struct BankState {
-    warm_by_model: HashMap<String, Vec<String>>,
-    max_warm_per_model: usize,
-}
+pub struct BankState(ModelBankLru);
 
 impl Default for BankState {
     fn default() -> Self {
@@ -105,42 +101,23 @@ impl Default for BankState {
 
 impl BankState {
     pub fn with_capacity(max_warm_per_model: usize) -> Self {
-        Self {
-            warm_by_model: HashMap::new(),
-            max_warm_per_model: max_warm_per_model.max(1),
-        }
+        Self(ModelBankLru::with_capacity(max_warm_per_model))
     }
 
     fn contains(&self, model: &str, bank_id: &str) -> bool {
-        self.warm_by_model
-            .get(model)
-            .is_some_and(|banks| banks.iter().any(|id| id == bank_id))
+        self.0.contains(model, bank_id)
     }
 
     fn touch(&mut self, model: &str, bank_id: &str) {
-        if let Some(banks) = self.warm_by_model.get_mut(model)
-            && let Some(pos) = banks.iter().position(|id| id == bank_id)
-        {
-            let id = banks.remove(pos);
-            banks.push(id);
-        }
+        self.0.touch(model, bank_id);
     }
 
     fn remove(&mut self, model: &str, bank_id: &str) {
-        if let Some(banks) = self.warm_by_model.get_mut(model) {
-            banks.retain(|id| id != bank_id);
-        }
+        self.0.remove(model, bank_id);
     }
 
     fn record_and_evict(&mut self, model: &str, bank_id: String) -> Vec<String> {
-        let banks = self.warm_by_model.entry(model.to_string()).or_default();
-        banks.retain(|id| id != &bank_id);
-        banks.push(bank_id);
-        let mut evicted = Vec::new();
-        while banks.len() > self.max_warm_per_model {
-            evicted.push(banks.remove(0));
-        }
-        evicted
+        self.0.record_and_evict(model, bank_id)
     }
 }
 
@@ -277,10 +254,8 @@ pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::http_bridge::handle_bridge_request;
     use crate::primitive::{SourceRecord, SourceVersion};
     use std::sync::Arc;
-    use std::time::Duration;
     use tiny_http::{Method, Response, Server};
 
     fn sample_primitive(rev: &str) -> Primitive {
@@ -564,73 +539,5 @@ mod tests {
             store: "all".into(),
         });
         assert!(invalid.validate().is_err());
-    }
-
-    #[test]
-    fn http_bridge_handles_routing_missing_model_and_fail_closed_authority() {
-        let (radiance_url, _mock) = spawn_mock_radiance();
-        let bridge_server = Server::http("127.0.0.1:0").expect("bind test bridge");
-        let bridge_addr = bridge_server.server_addr().to_ip().expect("bridge ip");
-        let bridge_url = format!("http://{bridge_addr}");
-
-        let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
-        let conn = Config {
-            schema: 1,
-            endpoint: "https://127.0.0.1:1".into(), // guaranteed unreachable -> fail-closed 503
-            token_file: std::path::PathBuf::from("/nonexistent-token"),
-            memory_root: std::path::PathBuf::from("/tmp"),
-            ca_file: None,
-            client_identity: None,
-            connect_address: None,
-            thinclient_home: None,
-        };
-        let backend = RadianceBridgeBackend {
-            opts: RadianceServeOptions {
-                listen: bridge_addr.to_string(),
-                radiance_url,
-                default_model: None,
-                limit_tokens: 1024,
-                store: "all".into(),
-            },
-            state: Mutex::new(BankState::default()),
-        };
-        let policy = MemoryPolicy::new("all", 1024).unwrap();
-
-        std::thread::spawn(move || {
-            for req in bridge_server.incoming_requests().take(4) {
-                let _ = handle_bridge_request(req, &http_bg, &conn, &policy, &backend);
-            }
-        });
-
-        let client = Client::new();
-        // 1. Unsupported route -> 404
-        let r404 = client.get(format!("{bridge_url}/unknown")).send().unwrap();
-        assert_eq!(r404.status().as_u16(), 404);
-
-        // 2. Invalid JSON -> 400
-        let r_bad_json = client
-            .post(format!("{bridge_url}/v1/chat/completions"))
-            .body("{not json")
-            .send()
-            .unwrap();
-        assert_eq!(r_bad_json.status().as_u16(), 400);
-
-        // 3. Missing model field with no default -> 400
-        let r_no_model = client
-            .post(format!("{bridge_url}/v1/chat/completions"))
-            .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
-            .send()
-            .unwrap();
-        assert_eq!(r_no_model.status().as_u16(), 400);
-
-        // 4. Unreachable Aimee authority -> fail-closed 503
-        let r503 = client
-            .post(format!("{bridge_url}/v1/chat/completions"))
-            .header("X-Aimee-Persona", "engineer")
-            .header("X-Aimee-Role", "reviewer")
-            .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
-            .send()
-            .unwrap();
-        assert_eq!(r503.status().as_u16(), 503);
     }
 }

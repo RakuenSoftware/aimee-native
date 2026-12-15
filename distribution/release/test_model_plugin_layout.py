@@ -73,7 +73,8 @@ else:
         self.assertIn('if config.get("adapter") != BOUND_ADAPTER:', cli_src)
         self.assertIn("Path(binding['contract'])", cli_src)
         self.assertIn('class VllmEngine(EngineClient):', engines_src)
-        self.assertIn('class RadianceEngine(EngineClient):', engines_src)
+        self.assertIn('class BridgeEngineClient(EngineClient):', engines_src)
+        self.assertIn('class RadianceEngine(BridgeEngineClient):', engines_src)
         self.assertIn("subcommands = ('serve-radiance',)", engines_src)
 
 

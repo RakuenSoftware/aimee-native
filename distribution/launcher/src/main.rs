@@ -86,36 +86,13 @@ enum Action {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Serve an OpenAI-compatible native-memory bridge in front of a Radiance server.
-    ServeRadiance(native::engine::RadianceArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a llama.cpp (`llama-server`) instance.
-    ServeLlamacpp(native::engine::LlamaCppArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of an SGLang server (RadixAttention).
-    ServeSglang(native::engine::PrefixCacheArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of an MLX (`mlx_lm.server`) instance.
-    ServeMlx(native::engine::PrefixCacheArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a Strata server.
-    ServeStrata(native::engine::PrefixCacheArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a Basalt server (Blackwell).
-    ServeBasalt(native::engine::PrefixCacheArgs),
+    #[command(flatten)]
+    ProxyEngine(native::engine::ProxyEngineCommand),
     /// Restore the preceding installed release; does not downgrade memory.
     Rollback,
     /// Show installation/hardware information without reading credentials.
     Doctor,
 }
-fn run_prefix_cache(
-    root: &std::path::Path,
-    profile: native::engine::prefix_cache::PrefixCacheProfile,
-    args: native::engine::PrefixCacheArgs,
-) -> Result<()> {
-    let connection: native::Config = serde_json::from_slice(
-        &fs::read(root.join("config.json"))
-            .with_context(|| format!("connect Aimee before starting serve-{}", profile.engine_name))?,
-    )?;
-    let engine = native::engine::prefix_cache::PrefixCacheEngine::from_args(profile, args, None);
-    native::engine::run(&engine, connection)
-}
-
 fn aimee_home(explicit: Option<PathBuf>) -> Result<PathBuf> {
     native::thin_client::resolve_aimee_home(explicit)
 }
@@ -544,33 +521,12 @@ fn run() -> Result<()> {
             return native::runtime::supervise(&root, &mut cmd, &defaults.native_model,
                 defaults.disk_budget, connection.memory_root.join("selection.sock"));
         }
-        Action::ServeRadiance(args) => {
-            let config_path = root.join("config.json");
+        Action::ProxyEngine(cmd) => {
             let connection: native::Config = serde_json::from_slice(
-                &fs::read(&config_path).context("connect Aimee before starting serve-radiance")?,
+                &fs::read(root.join("config.json"))
+                    .with_context(|| format!("connect Aimee before starting {}", cmd.subcommand_name()))?,
             )?;
-            let radiance = native::engine::radiance::RadianceEngine::from_args(args, None);
-            return native::engine::run(&radiance, connection);
-        }
-        Action::ServeLlamacpp(args) => {
-            let config_path = root.join("config.json");
-            let connection: native::Config = serde_json::from_slice(
-                &fs::read(&config_path).context("connect Aimee before starting serve-llamacpp")?,
-            )?;
-            let llamacpp = native::engine::llamacpp::LlamaCppEngine::from_args(args, None);
-            return native::engine::run(&llamacpp, connection);
-        }
-        Action::ServeSglang(args) => {
-            return run_prefix_cache(&root, native::engine::prefix_cache::SGLANG_PROFILE, args);
-        }
-        Action::ServeMlx(args) => {
-            return run_prefix_cache(&root, native::engine::prefix_cache::MLX_PROFILE, args);
-        }
-        Action::ServeStrata(args) => {
-            return run_prefix_cache(&root, native::engine::prefix_cache::STRATA_PROFILE, args);
-        }
-        Action::ServeBasalt(args) => {
-            return run_prefix_cache(&root, native::engine::prefix_cache::BASALT_PROFILE, args);
+            return cmd.run(connection, None);
         }
         Action::Run { port } => {
             let a = native::active(&root)?;

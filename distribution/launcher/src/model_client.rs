@@ -6,10 +6,7 @@
 //! engine code is replicated in client binaries.
 use aimee_native_launcher as native;
 use aimee_native_launcher::engine::{
-    self, LlamaCppArgs, PrefixCacheArgs, RadianceArgs, VllmArgs,
-    llamacpp::LlamaCppEngine,
-    prefix_cache::{BASALT_PROFILE, MLX_PROFILE, PrefixCacheEngine, SGLANG_PROFILE, STRATA_PROFILE},
-    radiance::RadianceEngine,
+    self, ProxyEngineCommand, VllmArgs,
     vllm::{VllmEngine, VllmPluginBinding},
 };
 use anyhow::{Context, Result, ensure};
@@ -40,18 +37,8 @@ enum Action {
     },
     /// Serve the bound model with vLLM.
     Serve(VllmArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a Radiance server.
-    ServeRadiance(RadianceArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a llama.cpp (`llama-server`) instance.
-    ServeLlamacpp(LlamaCppArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of an SGLang server (RadixAttention).
-    ServeSglang(PrefixCacheArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of an MLX (`mlx_lm.server`) instance.
-    ServeMlx(PrefixCacheArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a Strata server.
-    ServeStrata(PrefixCacheArgs),
-    /// Serve an OpenAI-compatible native-memory bridge in front of a Basalt server (Blackwell).
-    ServeBasalt(PrefixCacheArgs),
+    #[command(flatten)]
+    ProxyEngine(ProxyEngineCommand),
     #[command(hide = true)]
     MemoryAgent {
         #[arg(long)]
@@ -169,35 +156,9 @@ fn main() -> Result<()> {
             };
             engine::run(&vllm, connection)?;
         }
-        Action::ServeRadiance(args) => {
+        Action::ProxyEngine(cmd) => {
             let connection = open_enrolled_connection(&connection_path, &memory)?;
-            let radiance = RadianceEngine::from_args(args, Some(binding.adapter));
-            engine::run(&radiance, connection)?;
-        }
-        Action::ServeLlamacpp(args) => {
-            let connection = open_enrolled_connection(&connection_path, &memory)?;
-            let llamacpp = LlamaCppEngine::from_args(args, Some(binding.adapter));
-            engine::run(&llamacpp, connection)?;
-        }
-        Action::ServeSglang(args) => {
-            let connection = open_enrolled_connection(&connection_path, &memory)?;
-            let eng = PrefixCacheEngine::from_args(SGLANG_PROFILE, args, Some(binding.adapter));
-            engine::run(&eng, connection)?;
-        }
-        Action::ServeMlx(args) => {
-            let connection = open_enrolled_connection(&connection_path, &memory)?;
-            let eng = PrefixCacheEngine::from_args(MLX_PROFILE, args, Some(binding.adapter));
-            engine::run(&eng, connection)?;
-        }
-        Action::ServeStrata(args) => {
-            let connection = open_enrolled_connection(&connection_path, &memory)?;
-            let eng = PrefixCacheEngine::from_args(STRATA_PROFILE, args, Some(binding.adapter));
-            engine::run(&eng, connection)?;
-        }
-        Action::ServeBasalt(args) => {
-            let connection = open_enrolled_connection(&connection_path, &memory)?;
-            let eng = PrefixCacheEngine::from_args(BASALT_PROFILE, args, Some(binding.adapter));
-            engine::run(&eng, connection)?;
+            cmd.run(connection, Some(binding.adapter))?;
         }
     }
     Ok(())
