@@ -36,7 +36,11 @@ class FinalizationTests(unittest.TestCase):
             dependency = root / 'vllm_gguf_plugin-0.0.5+triton-py3-none-any.whl'
             with zipfile.ZipFile(dependency, 'w') as archive:
                 archive.writestr('vllm_gguf_plugin-0.0.5+triton.dist-info/METADATA', b'Version: 0.0.5+triton\n')
-            packages = ('aimee_gemma4_12b', 'aimee_gemma4_26b', 'aimee_qwen3_8_27b', 'aimee_native_runtime')
+            packages = (
+                'aimee_gemma4_e2b', 'aimee_gemma4_e4b', 'aimee_gemma4_12b',
+                'aimee_gemma4_26b', 'aimee_qwen3_8_27b', 'aimee_qwen4_35b_a3b',
+                'aimee_native_runtime',
+            )
             for package in packages:
                 with zipfile.ZipFile(wheels / (package + '-0.3.0-cp312-cp312-linux_x86_64.whl'), 'w') as archive:
                     extra = '\nProvides-Extra: gguf\nRequires-Dist: vllm-gguf-plugin==0.0.5+triton; extra == "gguf"' if existing_extra and 'gemma' in package else ''
