@@ -21,7 +21,11 @@ class SharedLayoutTests(unittest.TestCase):
             (runtime / '_model.py').write_text(BINDING_SOURCE)
             (runtime / 'model_adapter.py').write_text(shared_source(ORIGIN, 'model_adapter'))
             (runtime / 'cli.py').write_text("from ._model import selected_binding\ndef command(path): return path, selected_binding()['adapter']\n")
-            for model, package in [('gemma4-12b', 'aimee_gemma4_12b'), ('qwen3-8-27b', 'aimee_qwen3_8_27b')]:
+            for model, package in [
+                ('gemma4-12b', 'aimee_gemma4_12b'),
+                ('qwen3-8-27b', 'aimee_qwen3_8_27b'),
+                ('qwen4-35b-a3b', 'aimee_qwen4_35b_a3b'),
+            ]:
                 plugin = root / package
                 write_binding(plugin)
                 (plugin / '__init__.py').write_text('')
@@ -61,6 +65,16 @@ else:
     raise AssertionError('tampered dedicated library accepted')
 '''
             subprocess.run([sys.executable, '-c', code], cwd=root, check=True)
+
+    def test_shared_cli_source_dispatches_via_engine_registry_and_binds_adapter(self):
+        cli_src = shared_source(ORIGIN, 'cli')
+        engines_src = shared_source(ORIGIN, 'engines')
+        self.assertIn('enrolled_subcommands()', cli_src)
+        self.assertIn('if config.get("adapter") != BOUND_ADAPTER:', cli_src)
+        self.assertIn("Path(binding['contract'])", cli_src)
+        self.assertIn('class VllmEngine(EngineClient):', engines_src)
+        self.assertIn('class RadianceEngine(EngineClient):', engines_src)
+        self.assertIn("subcommands = ('serve-radiance',)", engines_src)
 
 
 if __name__ == '__main__':

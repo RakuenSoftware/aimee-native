@@ -6,9 +6,10 @@ Memory is kept outside the chat prompt. Aimee owns authentication, source
 selection, authorization and updates; this repository owns model-specific
 adapters, local preparation, native storage and serving integration.
 
-The current product uses five dedicated model plugins with one shared Rust
-connection/runtime and the unmodified vLLM framework. The Python Qwen adapter,
-standalone Rust Qwen server and Go publication tools are retained research paths.
+The current product uses six dedicated model plugins with one shared Rust
+connection/runtime supporting both the unmodified vLLM framework and Radiance
+(`serve-radiance`). The Python Qwen adapter, standalone Rust Qwen server and Go
+publication tools are retained research paths.
 
 Install [release v0.3.4](https://github.com/RakuenSoftware/aimee-native/releases/tag/v0.3.4)
 using the [signed download and installation instructions](distribution/release/github/v0.3.4/INSTALL.md).
@@ -17,8 +18,9 @@ matching source and notices. Model weights and the GPU runtime are supplied sepa
 
 ## Documentation
 
-- [Install, enroll, configure and operate a model](docs/usage.md)
-- [Qwen4 native memory with Radiance (`serve-radiance`)](docs/radiance-qwen4.md)
+- [Install, enroll, configure and operate a model (vLLM & Radiance)](docs/usage.md)
+- [All-model native memory with Radiance (`serve-radiance`)](docs/radiance.md)
+- [Qwen4-35B-A3B Radiance recipe and bare-metal validation](docs/radiance-qwen4.md)
 - [Aimee v1.0.2 compatibility and protocol](docs/aimee-compatibility.md)
 - [Build and test from source](docs/development.md)
 - [Documentation map](docs/README.md)
@@ -37,13 +39,14 @@ profile. CPU and protocol tests do not establish GPU qualification.
 
 ## Models
 
-| Model | Package and console command |
-|---|---|
-| Gemma4 E2B | `aimee-gemma4-e2b` |
-| Gemma4 E4B | `aimee-gemma4-e4b` |
-| Gemma4 12B | `aimee-gemma4-12b` |
-| Gemma4 26B A4B | `aimee-gemma4-26b` |
-| Qwen 3.8 27B | `aimee-qwen3-8-27b` |
+| Model | Package and console command | Backends |
+|---|---|---|
+| Gemma4 E2B | `aimee-gemma4-e2b` | vLLM, Radiance |
+| Gemma4 E4B | `aimee-gemma4-e4b` | vLLM, Radiance |
+| Gemma4 12B | `aimee-gemma4-12b` | vLLM, Radiance |
+| Gemma4 26B A4B | `aimee-gemma4-26b` | vLLM, Radiance |
+| Qwen 3.8 27B | `aimee-qwen3-8-27b` | vLLM, Radiance |
+| Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | vLLM, Radiance |
 
 See [qualified profiles and installation](docs/usage.md). Model weights are
 supplied separately and are never committed here. Qwen consumes its complete

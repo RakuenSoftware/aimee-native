@@ -1,14 +1,18 @@
-//! Radiance native-memory bridge for `aimee-native`.
+//! Radiance [`InferenceEngine`] implementation for Aimee Native.
 //!
-//! Fetches Aimee-authorized personal memory via `POST /v1/native/primitive` (reusing the enrolled
-//! mTLS thin-client profile), prepares & warms a named KV + Gated DeltaNet bank on Radiance via
-//! `POST /v1/native/banks`, evicts superseded banks via `POST /v1/native/banks/delete`, and forwards
-//! `/v1/chat/completions` with `native_bank_id` while keeping memory outside the chat prompt.
+//! Fetches Aimee-authorized memory via the shared [`super::fetch_effective_memory`]
+//! helper, prepares & warms named KV + Gated DeltaNet banks on Radiance via
+//! `POST /v1/native/banks`, evicts LRU banks via `POST /v1/native/banks/delete`,
+//! and forwards `/v1/chat/completions` with `native_bank_id` while keeping
+//! memory outside the chat prompt.
 
-use crate::Config;
-use crate::primitive::{
-    Primitive, fetch_baseline_with_store_and_context, fetch_with_store_and_context, validate_store,
+use super::{
+    InferenceEngine, MemoryContext, MemoryPolicy, RadianceArgs, extract_task_hint as shared_extract_task_hint,
+    fetch_effective_memory, format_memory_text as shared_format_memory_text,
 };
+pub use super::SUPPORTED_MODELS;
+use crate::Config;
+use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -28,6 +32,57 @@ pub struct RadianceServeOptions {
     pub store: String,
 }
 
+/// Radiance backend implementing the shared [`InferenceEngine`] interface.
+#[derive(Clone, Debug)]
+pub struct RadianceEngine {
+    pub options: RadianceServeOptions,
+}
+
+impl RadianceEngine {
+    pub fn new(options: RadianceServeOptions) -> Self {
+        Self { options }
+    }
+
+    pub fn from_args(args: RadianceArgs, fallback_model: Option<String>) -> Self {
+        Self {
+            options: RadianceServeOptions {
+                listen: args.listen,
+                radiance_url: args.radiance_url,
+                default_model: args.model.or(fallback_model),
+                limit_tokens: args.limit_tokens,
+                store: args.store,
+            },
+        }
+    }
+
+    fn policy(&self) -> Result<MemoryPolicy> {
+        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)
+    }
+}
+
+impl InferenceEngine for RadianceEngine {
+    fn name(&self) -> &'static str {
+        "radiance"
+    }
+
+    fn validate(&self) -> Result<()> {
+        let _ = self.policy()?;
+        ensure!(
+            !self.options.listen.trim().is_empty(),
+            "Radiance listen address must be non-empty"
+        );
+        ensure!(
+            !self.options.radiance_url.trim().is_empty(),
+            "Radiance upstream URL must be non-empty"
+        );
+        Ok(())
+    }
+
+    fn serve(&self, connection: Config) -> Result<()> {
+        serve_radiance(connection, self.options.clone())
+    }
+}
+
 /// Deterministic bank ID and revision string from `(model, optional instructions, sorted record versions)`.
 pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, String) {
     let mut keys: Vec<String> = primitive
@@ -45,105 +100,37 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
     hasher.update(b"\n");
-    if let Some(instr) = primitive.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(instr) = primitive
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         hasher.update(b"instructions:");
         hasher.update(instr.as_bytes());
         hasher.update(b"\n");
     }
     hasher.update(rev_joined.as_bytes());
     let digest = hex::encode(hasher.finalize());
-    (format!("aimee-{}", &digest[..24]), format!("sha256:{}", &digest[..16]))
+    (
+        format!("aimee-{}", &digest[..24]),
+        format!("sha256:{}", &digest[..16]),
+    )
 }
 
-/// Render prioritized persona/role instructions (first up to 4k tokens) followed
-/// by Aimee memory records into canonical text for Radiance's native-bank prefill.
 pub fn format_memory_text(primitive: &Primitive) -> String {
-    let mut out = String::new();
-    if let Some(instr) = primitive.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(instr);
-    }
-    for rec in &primitive.records {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("- ");
-        out.push_str(rec.content.trim());
-    }
-    out
+    shared_format_memory_text(primitive)
 }
 
-const MAX_TASK_HINT_BYTES: usize = 1024;
-
-fn extract_message_text(msg: &Value) -> Option<String> {
-    match msg.get("content") {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(truncate_utf8(s.trim(), MAX_TASK_HINT_BYTES)),
-        Some(Value::Array(parts)) => {
-            let mut acc = String::new();
-            for part in parts {
-                if part.get("type").and_then(|v| v.as_str()) == Some("text")
-                    && let Some(t) = part.get("text").and_then(|v| v.as_str())
-                {
-                    if !acc.is_empty() {
-                        acc.push('\n');
-                    }
-                    acc.push_str(t);
-                }
-            }
-            if !acc.trim().is_empty() {
-                Some(truncate_utf8(acc.trim(), MAX_TASK_HINT_BYTES))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Extract a `task_hint` from an OpenAI chat request body.
-/// Prefers the latest non-empty `user` message; falls back to the latest non-empty
-/// `assistant`, `tool`, or `system` message when a compacted tool-use loop has no
-/// `role: "user"` messages left in the window.
 pub fn extract_task_hint(body: &Value) -> Option<String> {
-    let msgs = body.get("messages")?.as_array()?;
-    for msg in msgs.iter().rev() {
-        if msg.get("role").and_then(|v| v.as_str()) == Some("user")
-            && let Some(hint) = extract_message_text(msg)
-        {
-            return Some(hint);
-        }
-    }
-    for fallback_role in ["assistant", "tool", "system"] {
-        for msg in msgs.iter().rev() {
-            if msg.get("role").and_then(|v| v.as_str()) == Some(fallback_role)
-                && let Some(hint) = extract_message_text(msg)
-            {
-                return Some(hint);
-            }
-        }
-    }
-    None
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
+    shared_extract_task_hint(body)
 }
 
 /// Maximum number of warm native banks retained concurrently per model before
-/// evicting the least-recently-used bank. Keeping multiple banks warm avoids
-/// prepare/delete thrashing when concurrent sessions or helper/classifier turns
-/// alternate between distinct memory sets on the same model.
+/// evicting the least-recently-used bank.
 pub const MAX_WARM_BANKS_PER_MODEL: usize = 8;
 
 pub struct BankState {
-    /// Warm prepared bank IDs per model, ordered from least-recently-used (front)
-    /// to most-recently-used (back).
     warm_by_model: HashMap<String, Vec<String>>,
     max_warm_per_model: usize,
 }
@@ -183,7 +170,6 @@ impl BankState {
         }
     }
 
-    /// Record `bank_id` as most-recently-used for `model`, returning any evicted LRU bank IDs.
     fn record_and_evict(&mut self, model: &str, bank_id: String) -> Vec<String> {
         let banks = self.warm_by_model.entry(model.to_string()).or_default();
         banks.retain(|id| id != &bank_id);
@@ -211,17 +197,15 @@ pub fn sync_bank_with_radiance(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     if primitive.records.is_empty() && !has_instructions {
-        // Do not evict warm banks for `model`: other concurrent sessions or
-        // turns on the same model may still be using them.
         return Ok(None);
     }
 
     let (bank_id, revision) = compute_bank_identity(model, primitive);
     let already_warm = state.lock().unwrap().contains(model, &bank_id);
     if already_warm {
-        // Verify Radiance still holds the bank (e.g. after a Radiance restart or eviction).
         let still_present = http
-            .get(format!("{base}/v1/native/banks?model={model}"))
+            .get(format!("{base}/v1/native/banks"))
+            .query(&[("model", model)])
             .send()
             .ok()
             .and_then(|r| r.json::<Value>().ok())
@@ -276,11 +260,7 @@ pub fn sync_bank_with_radiance(
 
 /// Serve an OpenAI-compatible HTTP bridge in front of Radiance backed by Aimee native memory.
 pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<()> {
-    ensure!(
-        (64..=8192).contains(&opts.limit_tokens),
-        "limit_tokens must be between 64 and 8192"
-    );
-    validate_store(&opts.store)?;
+    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?;
     let server = Server::http(&opts.listen)
         .map_err(|e| anyhow::anyhow!("failed to bind {}: {e}", opts.listen))?;
     let http = Client::builder()
@@ -290,6 +270,7 @@ pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<
     let state = Arc::new(Mutex::new(BankState::default()));
     let conn = Arc::new(connection);
     let opts = Arc::new(opts);
+    let policy = Arc::new(policy);
 
     eprintln!(
         "Aimee Native (Radiance): listening on http://{} -> {} (store={})",
@@ -301,8 +282,9 @@ pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<
         let state = state.clone();
         let conn = conn.clone();
         let opts = opts.clone();
+        let policy = policy.clone();
         std::thread::spawn(move || {
-            if let Err(e) = handle_request(request, &http, &state, &conn, &opts) {
+            if let Err(e) = handle_request(request, &http, &state, &conn, &opts, &policy) {
                 eprintln!("Aimee Native (Radiance) error: {e:#}");
             }
         });
@@ -325,6 +307,7 @@ fn handle_request(
     state: &Mutex<BankState>,
     conn: &Config,
     opts: &RadianceServeOptions,
+    policy: &MemoryPolicy,
 ) -> Result<()> {
     let base = opts.radiance_url.trim_end_matches('/');
     let path = req.url().to_string();
@@ -340,7 +323,11 @@ fn handle_request(
             .to_string();
         let bytes = upstream.bytes()?.to_vec();
         let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
-        req.respond(Response::from_data(bytes).with_status_code(StatusCode(status)).with_header(header))?;
+        req.respond(
+            Response::from_data(bytes)
+                .with_status_code(StatusCode(status))
+                .with_header(header),
+        )?;
         return Ok(());
     }
 
@@ -373,55 +360,32 @@ fn handle_request(
         let model = body
             .get("model")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| opts.default_model.clone())
             .unwrap_or_default();
+        if model.is_empty() {
+            req.respond(json_error(400, "missing model field"))?;
+            return Ok(());
+        }
 
-        let mut primitive = if let Some(task_hint) = extract_task_hint(&body) {
-            match fetch_with_store_and_context(
-                http,
-                conn,
-                &task_hint,
-                opts.limit_tokens,
-                &opts.store,
-                req_persona.as_deref(),
-                req_role.as_deref(),
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    req.respond(json_error(503, &format!("Aimee memory authority unavailable: {e}")))?;
-                    return Ok(());
-                }
-            }
-        } else {
-            Primitive {
-                schema: 1,
-                instructions: None,
-                records: Vec::new(),
+        let task_hint = extract_task_hint(&body);
+        let ctx = MemoryContext {
+            query: task_hint.as_deref(),
+            persona: req_persona.as_deref(),
+            role: req_role.as_deref(),
+        };
+        let primitive = match fetch_effective_memory(http, conn, policy, &ctx, None) {
+            Ok(p) => p,
+            Err(e) => {
+                req.respond(json_error(
+                    503,
+                    &format!("Aimee memory authority unavailable: {e}"),
+                ))?;
+                return Ok(());
             }
         };
-
-        if primitive.records.is_empty() {
-            match fetch_baseline_with_store_and_context(
-                http,
-                conn,
-                opts.limit_tokens,
-                &opts.store,
-                req_persona.as_deref(),
-                req_role.as_deref(),
-            ) {
-                Ok(mut baseline) if !baseline.records.is_empty() || baseline.instructions.is_some() => {
-                    if baseline.instructions.is_none() {
-                        baseline.instructions = primitive.instructions.take();
-                    }
-                    primitive = baseline;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Aimee Native (Radiance) baseline recall fallback failed: {e:#}");
-                }
-            }
-        }
 
         match sync_bank_with_radiance(http, base, state, &model, &primitive) {
             Ok(Some(bank_id)) => {
@@ -431,7 +395,10 @@ fn handle_request(
             }
             Ok(None) => {}
             Err(e) => {
-                req.respond(json_error(502, &format!("Radiance native-bank prepare failed: {e}")))?;
+                req.respond(json_error(
+                    502,
+                    &format!("Radiance native-bank prepare failed: {e}"),
+                ))?;
                 return Ok(());
             }
         }
@@ -455,7 +422,10 @@ fn handle_request(
     }
 
     let method = req.method().clone();
-    req.respond(json_error(404, &format!("unsupported route: {} {}", method, path)))?;
+    req.respond(json_error(
+        404,
+        &format!("unsupported route: {} {}", method, path),
+    ))?;
     Ok(())
 }
 
@@ -600,7 +570,6 @@ mod tests {
         let id2 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p2)
             .unwrap()
             .unwrap();
-        // Alternating back and forth should hit warm banks with zero extra prepares or deletes.
         assert_eq!(
             sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
                 .unwrap()
@@ -635,9 +604,7 @@ mod tests {
         let id2 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p2)
             .unwrap()
             .unwrap();
-        // Touch id1 so id2 becomes least-recently-used.
         sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1).unwrap();
-        // Preparing id3 should evict id2 (LRU), keeping id1 and id3 warm.
         let id3 = sync_bank_with_radiance(&http, &url, &state, "qwen4", &p3)
             .unwrap()
             .unwrap();
@@ -666,7 +633,6 @@ mod tests {
             sync_bank_with_radiance(&http, &url, &state, "qwen4", &empty).unwrap(),
             None
         );
-        // Bank id1 should still be warm without re-preparing.
         assert_eq!(
             sync_bank_with_radiance(&http, &url, &state, "qwen4", &p1)
                 .unwrap()
@@ -690,7 +656,6 @@ mod tests {
         let text = format_memory_text(&p1);
         assert!(text.starts_with("## Persona\nEngineer instructions\n- Project codename"));
 
-        // Instructions alone (without memory records) still prepare a warm bank.
         let (url, mock) = spawn_mock_radiance();
         let http = Client::new();
         let state = Mutex::new(BankState::with_capacity(4));
@@ -703,5 +668,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(mock.lock().unwrap().banks, vec![id]);
+    }
+
+    #[test]
+    fn all_supported_models_maintain_isolated_warm_banks() {
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(2));
+        let p = sample_primitive("1");
+        let mut seen_ids = std::collections::HashSet::new();
+
+        for model in SUPPORTED_MODELS {
+            let id = sync_bank_with_radiance(&http, &url, &state, model, &p)
+                .unwrap()
+                .unwrap();
+            assert!(seen_ids.insert(id.clone()), "bank ID collision for {model}");
+            let id_again = sync_bank_with_radiance(&http, &url, &state, model, &p)
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, id_again);
+        }
+
+        let st = mock.lock().unwrap();
+        assert_eq!(st.prepares.len(), SUPPORTED_MODELS.len());
+        assert!(st.deletes.is_empty());
+        assert_eq!(st.banks.len(), SUPPORTED_MODELS.len());
+    }
+
+    #[test]
+    fn radiance_engine_validates_options_via_trait() {
+        let valid = RadianceEngine::new(RadianceServeOptions {
+            listen: "127.0.0.1:8001".into(),
+            radiance_url: "http://127.0.0.1:8000".into(),
+            default_model: Some("gemma4-12b".into()),
+            limit_tokens: 4096,
+            store: "all".into(),
+        });
+        assert_eq!(valid.name(), "radiance");
+        assert!(valid.validate().is_ok());
+
+        let invalid = RadianceEngine::new(RadianceServeOptions {
+            listen: "".into(),
+            radiance_url: "http://127.0.0.1:8000".into(),
+            default_model: None,
+            limit_tokens: 4096,
+            store: "all".into(),
+        });
+        assert!(invalid.validate().is_err());
     }
 }

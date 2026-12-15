@@ -87,19 +87,7 @@ enum Action {
         config: PathBuf,
     },
     /// Serve an OpenAI-compatible native-memory bridge in front of a Radiance server.
-    ServeRadiance {
-        #[arg(long, default_value = "127.0.0.1:8001")]
-        listen: String,
-        #[arg(long, default_value = "http://127.0.0.1:8000")]
-        radiance_url: String,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, default_value_t = 6144)]
-        limit_tokens: u32,
-        /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
-        #[arg(long, default_value = "all")]
-        store: String,
-    },
+    ServeRadiance(native::engine::RadianceArgs),
     /// Restore the preceding installed release; does not downgrade memory.
     Rollback,
     /// Show installation/hardware information without reading credentials.
@@ -546,27 +534,13 @@ fn run() -> Result<()> {
             return native::runtime::supervise(&root, &mut cmd, &defaults.native_model,
                 defaults.disk_budget, connection.memory_root.join("selection.sock"));
         }
-        Action::ServeRadiance {
-            listen,
-            radiance_url,
-            model,
-            limit_tokens,
-            store,
-        } => {
+        Action::ServeRadiance(args) => {
             let config_path = root.join("config.json");
             let connection: native::Config = serde_json::from_slice(
                 &fs::read(&config_path).context("connect Aimee before starting serve-radiance")?,
             )?;
-            return native::radiance::serve_radiance(
-                connection,
-                native::radiance::RadianceServeOptions {
-                    listen,
-                    radiance_url,
-                    default_model: model,
-                    limit_tokens,
-                    store,
-                },
-            );
+            let radiance = native::engine::radiance::RadianceEngine::from_args(args, None);
+            return native::engine::run(&radiance, connection);
         }
         Action::Run { port } => {
             let a = native::active(&root)?;

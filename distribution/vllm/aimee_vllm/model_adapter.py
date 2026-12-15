@@ -13,11 +13,9 @@ class ModelAdapter:
         if BOUND_ADAPTER is not None and config.get("adapter") != BOUND_ADAPTER:
             raise RuntimeError("this plugin belongs to a different model")
         # This is an entry-point registry, not an architecture implementation.
-        symbol = {
-            "gemma4-12b": "aimee_gemma4_12b_adapter",
-            "gemma4-26b": "aimee_gemma4_26b_adapter",
-            "qwen3-8-27b": "aimee_qwen3_8_27b_adapter",
-        }.get(config.get("adapter"))
+        from .engines import SUPPORTED_MODELS
+        entry = SUPPORTED_MODELS.get(config.get("adapter"))
+        symbol = entry[1] if entry is not None else None
         if symbol is None:
             raise RuntimeError("select the model's dedicated Rust adapter")
         self.serving = config
