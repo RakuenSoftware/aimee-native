@@ -5,7 +5,9 @@
 | Need | Guide |
 |---|---|
 | Install a model plugin, enroll, serve and call it | [Usage and operations](usage.md) |
+| Run all supported models across all 7 engines (SGLang, MLX, Strata, Basalt, etc.) | [All-engine guide](engines.md) |
 | Run all supported models with Radiance (`serve-radiance`) | [Radiance all-model guide](radiance.md) |
+| Run all supported models with `llama.cpp` (`serve-llamacpp`) | [llama.cpp all-model guide](llamacpp.md) |
 | Run Qwen4-35B-A3B recipe and bare-metal Radiance validation | [Radiance + Qwen4 guide](radiance-qwen4.md) |
 | Understand the Aimee release/API boundary | [Aimee compatibility](aimee-compatibility.md) |
 | Build, test and reproduce validation | [Development](development.md) |

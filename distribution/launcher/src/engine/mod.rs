@@ -4,6 +4,9 @@
 //! [`InferenceEngine`] and share the same Aimee primitive fetch, baseline
 //! fallback, task-hint extraction, and memory-policy validation logic.
 
+pub mod http_bridge;
+pub mod llamacpp;
+pub mod prefix_cache;
 pub mod radiance;
 pub mod vllm;
 
@@ -13,6 +16,7 @@ use anyhow::{Result, ensure};
 use clap::Args;
 use reqwest::blocking::Client;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Canonical model adapters supported by Aimee Native across all inference engines.
@@ -80,6 +84,49 @@ pub struct RadianceArgs {
     /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
     #[arg(long, default_value = "all")]
     pub store: String,
+}
+
+/// Shared CLI arguments for launching the llama.cpp (`llama-server`) engine bridge.
+#[derive(Clone, Debug, Args)]
+pub struct LlamaCppArgs {
+    #[arg(long, default_value = "127.0.0.1:8001")]
+    pub listen: String,
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    pub llamacpp_url: String,
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Dedicated llama-server slot index used to save/restore native banks.
+    #[arg(long, default_value_t = 0)]
+    pub slot_id: u32,
+    /// Optional local directory matching `llama-server --slot-save-path` for LRU `.bin` cleanup.
+    #[arg(long)]
+    pub slot_save_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 6144)]
+    pub limit_tokens: u32,
+    /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
+    #[arg(long, default_value = "all")]
+    pub store: String,
+}
+
+/// Shared CLI arguments for automatic prefix-caching OpenAI engines
+/// (SGLang, MLX, Strata, and Basalt).
+#[derive(Clone, Debug, Args)]
+pub struct PrefixCacheArgs {
+    #[arg(long, default_value = "127.0.0.1:8001")]
+    pub listen: String,
+    /// Upstream server URL (defaults to engine-specific default, e.g. :30000 for SGLang, :8080 for MLX/Strata/Basalt).
+    #[arg(long)]
+    pub upstream_url: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long, default_value_t = 6144)]
+    pub limit_tokens: u32,
+    /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
+    #[arg(long, default_value = "all")]
+    pub store: String,
+    /// Skip the 1-token cold prefix warm-up call and warm lazily on the first turn.
+    #[arg(long, default_value_t = false)]
+    pub no_warm_on_cold: bool,
 }
 
 /// Shared CLI arguments for launching the vLLM engine.
@@ -191,6 +238,41 @@ pub fn format_memory_facts(primitive: &Primitive, max_items: usize) -> Vec<&str>
         facts.push(rec.content.as_str());
     }
     facts
+}
+
+/// Deterministic bank ID and revision string from `(model, optional instructions, sorted record versions)`.
+pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, String) {
+    let mut keys: Vec<String> = primitive
+        .records
+        .iter()
+        .map(|r| {
+            format!(
+                "{}:{}:{}",
+                r.version.owner_id, r.version.record_id, r.version.record_revision
+            )
+        })
+        .collect();
+    keys.sort();
+    let rev_joined = keys.join(",");
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    hasher.update(b"\n");
+    if let Some(instr) = primitive
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(b"instructions:");
+        hasher.update(instr.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(rev_joined.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    (
+        format!("aimee-{}", &digest[..24]),
+        format!("sha256:{}", &digest[..16]),
+    )
 }
 
 /// Render prioritized persona/role instructions followed by bulleted Aimee

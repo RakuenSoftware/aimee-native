@@ -6,22 +6,19 @@
 //! and forwards `/v1/chat/completions` with `native_bank_id` while keeping
 //! memory outside the chat prompt.
 
+use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, MemoryContext, MemoryPolicy, RadianceArgs, extract_task_hint as shared_extract_task_hint,
-    fetch_effective_memory, format_memory_text as shared_format_memory_text,
+    InferenceEngine, MemoryPolicy, RadianceArgs, extract_task_hint as shared_extract_task_hint,
+    format_memory_text as shared_format_memory_text,
 };
-pub use super::SUPPORTED_MODELS;
+pub use super::{SUPPORTED_MODELS, compute_bank_identity};
 use crate::Config;
 use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug)]
 pub struct RadianceServeOptions {
@@ -81,41 +78,6 @@ impl InferenceEngine for RadianceEngine {
     fn serve(&self, connection: Config) -> Result<()> {
         serve_radiance(connection, self.options.clone())
     }
-}
-
-/// Deterministic bank ID and revision string from `(model, optional instructions, sorted record versions)`.
-pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, String) {
-    let mut keys: Vec<String> = primitive
-        .records
-        .iter()
-        .map(|r| {
-            format!(
-                "{}:{}:{}",
-                r.version.owner_id, r.version.record_id, r.version.record_revision
-            )
-        })
-        .collect();
-    keys.sort();
-    let rev_joined = keys.join(",");
-    let mut hasher = Sha256::new();
-    hasher.update(model.as_bytes());
-    hasher.update(b"\n");
-    if let Some(instr) = primitive
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        hasher.update(b"instructions:");
-        hasher.update(instr.as_bytes());
-        hasher.update(b"\n");
-    }
-    hasher.update(rev_joined.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    (
-        format!("aimee-{}", &digest[..24]),
-        format!("sha256:{}", &digest[..16]),
-    )
 }
 
 pub fn format_memory_text(primitive: &Primitive) -> String {
@@ -258,181 +220,68 @@ pub fn sync_bank_with_radiance(
     Ok(Some(bank_id))
 }
 
+struct RadianceBridgeBackend {
+    opts: RadianceServeOptions,
+    state: Mutex<BankState>,
+}
+
+impl BridgeBackend for RadianceBridgeBackend {
+    fn display_name(&self) -> &str {
+        "Radiance"
+    }
+
+    fn upstream_url(&self) -> &str {
+        &self.opts.radiance_url
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        self.opts.default_model.as_deref()
+    }
+
+    fn prepare_and_attach(
+        &self,
+        http: &Client,
+        model: &str,
+        primitive: &Primitive,
+        body: &mut Value,
+    ) -> Result<()> {
+        if let Some(bank_id) = sync_bank_with_radiance(
+            http,
+            self.opts.radiance_url.trim_end_matches('/'),
+            &self.state,
+            model,
+            primitive,
+        )? && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("native_bank_id".to_string(), Value::String(bank_id));
+        }
+        Ok(())
+    }
+}
+
 /// Serve an OpenAI-compatible HTTP bridge in front of Radiance backed by Aimee native memory.
 pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<()> {
     let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?;
-    let server = Server::http(&opts.listen)
-        .map_err(|e| anyhow::anyhow!("failed to bind {}: {e}", opts.listen))?;
-    let http = Client::builder()
-        .timeout(Duration::from_secs(600))
-        .build()
-        .context("failed to build HTTP client")?;
-    let state = Arc::new(Mutex::new(BankState::default()));
-    let conn = Arc::new(connection);
-    let opts = Arc::new(opts);
-    let policy = Arc::new(policy);
-
-    eprintln!(
-        "Aimee Native (Radiance): listening on http://{} -> {} (store={})",
-        opts.listen, opts.radiance_url, opts.store
-    );
-
-    for request in server.incoming_requests() {
-        let http = http.clone();
-        let state = state.clone();
-        let conn = conn.clone();
-        let opts = opts.clone();
-        let policy = policy.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle_request(request, &http, &state, &conn, &opts, &policy) {
-                eprintln!("Aimee Native (Radiance) error: {e:#}");
-            }
-        });
-    }
-    Ok(())
-}
-
-fn json_error(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    let body = serde_json::to_vec(&json!({"error": {"message": msg, "type": "aimee_native_error"}}))
-        .unwrap_or_default();
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-    Response::from_data(body)
-        .with_status_code(StatusCode(status))
-        .with_header(header)
-}
-
-fn handle_request(
-    mut req: tiny_http::Request,
-    http: &Client,
-    state: &Mutex<BankState>,
-    conn: &Config,
-    opts: &RadianceServeOptions,
-    policy: &MemoryPolicy,
-) -> Result<()> {
-    let base = opts.radiance_url.trim_end_matches('/');
-    let path = req.url().to_string();
-
-    if *req.method() == Method::Get && (path == "/v1/models" || path == "/health" || path == "/v1/health") {
-        let upstream = http.get(format!("{base}{path}")).send()?;
-        let status = upstream.status().as_u16();
-        let ct = upstream
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        let bytes = upstream.bytes()?.to_vec();
-        let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
-        req.respond(
-            Response::from_data(bytes)
-                .with_status_code(StatusCode(status))
-                .with_header(header),
-        )?;
-        return Ok(());
-    }
-
-    if *req.method() == Method::Post && (path == "/v1/chat/completions" || path == "/chat/completions") {
-        let mut req_persona: Option<String> = None;
-        let mut req_role: Option<String> = None;
-        for h in req.headers() {
-            if h.field.equiv("X-Aimee-Persona") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_persona = Some(v.to_string());
-                }
-            } else if h.field.equiv("X-Aimee-Role") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_role = Some(v.to_string());
-                }
-            }
-        }
-        let mut raw = Vec::new();
-        req.as_reader().take(64 * 1024 * 1024).read_to_end(&mut raw)?;
-        let mut body: Value = match serde_json::from_slice(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                req.respond(json_error(400, &format!("invalid JSON body: {e}")))?;
-                return Ok(());
-            }
-        };
-
-        let model = body
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| opts.default_model.clone())
-            .unwrap_or_default();
-        if model.is_empty() {
-            req.respond(json_error(400, "missing model field"))?;
-            return Ok(());
-        }
-
-        let task_hint = extract_task_hint(&body);
-        let ctx = MemoryContext {
-            query: task_hint.as_deref(),
-            persona: req_persona.as_deref(),
-            role: req_role.as_deref(),
-        };
-        let primitive = match fetch_effective_memory(http, conn, policy, &ctx, None) {
-            Ok(p) => p,
-            Err(e) => {
-                req.respond(json_error(
-                    503,
-                    &format!("Aimee memory authority unavailable: {e}"),
-                ))?;
-                return Ok(());
-            }
-        };
-
-        match sync_bank_with_radiance(http, base, state, &model, &primitive) {
-            Ok(Some(bank_id)) => {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("native_bank_id".to_string(), Value::String(bank_id));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                req.respond(json_error(
-                    502,
-                    &format!("Radiance native-bank prepare failed: {e}"),
-                ))?;
-                return Ok(());
-            }
-        }
-
-        let upstream = http
-            .post(format!("{base}{path}"))
-            .header("Content-Type", "application/json")
-            .body(serde_json::to_vec(&body)?)
-            .send()?;
-        let status = upstream.status().as_u16();
-        let ct = upstream
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
-        let response = Response::new(StatusCode(status), vec![header], upstream, None, None);
-        req.respond(response)?;
-        return Ok(());
-    }
-
-    let method = req.method().clone();
-    req.respond(json_error(
-        404,
-        &format!("unsupported route: {} {}", method, path),
-    ))?;
-    Ok(())
+    let listen = opts.listen.clone();
+    serve_bridge(
+        &listen,
+        connection,
+        policy,
+        RadianceBridgeBackend {
+            opts,
+            state: Mutex::new(BankState::default()),
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::http_bridge::handle_bridge_request;
     use crate::primitive::{SourceRecord, SourceVersion};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tiny_http::{Method, Response, Server};
 
     fn sample_primitive(rev: &str) -> Primitive {
         Primitive {
@@ -725,8 +574,7 @@ mod tests {
         let bridge_url = format!("http://{bridge_addr}");
 
         let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
-        let state = Arc::new(Mutex::new(BankState::default()));
-        let conn = Arc::new(Config {
+        let conn = Config {
             schema: 1,
             endpoint: "https://127.0.0.1:1".into(), // guaranteed unreachable -> fail-closed 503
             token_file: std::path::PathBuf::from("/nonexistent-token"),
@@ -735,19 +583,22 @@ mod tests {
             client_identity: None,
             connect_address: None,
             thinclient_home: None,
-        });
-        let opts = Arc::new(RadianceServeOptions {
-            listen: bridge_addr.to_string(),
-            radiance_url,
-            default_model: None,
-            limit_tokens: 1024,
-            store: "all".into(),
-        });
-        let policy = Arc::new(MemoryPolicy::new("all", 1024).unwrap());
+        };
+        let backend = RadianceBridgeBackend {
+            opts: RadianceServeOptions {
+                listen: bridge_addr.to_string(),
+                radiance_url,
+                default_model: None,
+                limit_tokens: 1024,
+                store: "all".into(),
+            },
+            state: Mutex::new(BankState::default()),
+        };
+        let policy = MemoryPolicy::new("all", 1024).unwrap();
 
         std::thread::spawn(move || {
             for req in bridge_server.incoming_requests().take(4) {
-                let _ = handle_request(req, &http_bg, &state, &conn, &opts, &policy);
+                let _ = handle_bridge_request(req, &http_bg, &conn, &policy, &backend);
             }
         });
 

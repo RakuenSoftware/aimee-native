@@ -161,11 +161,14 @@ environment file. Then run:
 aimee-gemma4-12b --root /absolute/path/to/instance serve --config ./serving.json --store all --limit-tokens 1024
 ```
 
-To serve the same enrolled model through Radiance instead of vLLM, use `serve-radiance` (see [Radiance all-model guide](radiance.md)):
+To serve the same enrolled model through Radiance, `llama.cpp`, SGLang, MLX, Strata, or Basalt instead of vLLM, use the corresponding subcommand (see [All-engine guide](engines.md), [Radiance guide](radiance.md), and [llama.cpp guide](llamacpp.md)):
 
 ```sh
 aimee-gemma4-12b --root /absolute/path/to/instance serve-radiance \
   --listen 127.0.0.1:8001 --radiance-url http://127.0.0.1:8000 --model gemma4-12b --store all
+
+aimee-gemma4-12b --root /absolute/path/to/instance serve-llamacpp \
+  --listen 127.0.0.1:8001 --llamacpp-url http://127.0.0.1:8080 --slot-id 0 --store all
 ```
 
 The managed service binds loopback. Use a normal authenticated OpenAI-compatible

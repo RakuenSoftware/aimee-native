@@ -7,9 +7,11 @@ selection, authorization and updates; this repository owns model-specific
 adapters, local preparation, native storage and serving integration.
 
 The current product uses six dedicated model plugins with one shared Rust
-connection/runtime supporting both the unmodified vLLM framework and Radiance
-(`serve-radiance`). The Python Qwen adapter, standalone Rust Qwen server and Go
-publication tools are retained research paths.
+connection/runtime supporting vLLM (`serve`), Radiance (`serve-radiance`),
+`llama.cpp` (`serve-llamacpp`), SGLang (`serve-sglang`), MLX (`serve-mlx`),
+Strata (`serve-strata`), and Basalt (`serve-basalt`). The Python Qwen adapter,
+standalone Rust Qwen server and Go publication tools are retained research
+paths.
 
 Install [release v0.3.4](https://github.com/RakuenSoftware/aimee-native/releases/tag/v0.3.4)
 using the [signed download and installation instructions](distribution/release/github/v0.3.4/INSTALL.md).
@@ -18,8 +20,10 @@ matching source and notices. Model weights and the GPU runtime are supplied sepa
 
 ## Documentation
 
-- [Install, enroll, configure and operate a model (vLLM & Radiance)](docs/usage.md)
+- [Install, enroll, configure and operate a model](docs/usage.md)
+- [All-engine guide (vLLM, Radiance, llama.cpp, SGLang, MLX, Strata, Basalt)](docs/engines.md)
 - [All-model native memory with Radiance (`serve-radiance`)](docs/radiance.md)
+- [All-model native memory with `llama.cpp` (`serve-llamacpp`)](docs/llamacpp.md)
 - [Qwen4-35B-A3B Radiance recipe and bare-metal validation](docs/radiance-qwen4.md)
 - [Aimee v1.0.2 compatibility and protocol](docs/aimee-compatibility.md)
 - [Build and test from source](docs/development.md)
@@ -41,12 +45,12 @@ profile. CPU and protocol tests do not establish GPU qualification.
 
 | Model | Package and console command | Backends |
 |---|---|---|
-| Gemma4 E2B | `aimee-gemma4-e2b` | vLLM, Radiance |
-| Gemma4 E4B | `aimee-gemma4-e4b` | vLLM, Radiance |
-| Gemma4 12B | `aimee-gemma4-12b` | vLLM, Radiance |
-| Gemma4 26B A4B | `aimee-gemma4-26b` | vLLM, Radiance |
-| Qwen 3.8 27B | `aimee-qwen3-8-27b` | vLLM, Radiance |
-| Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | vLLM, Radiance |
+| Gemma4 E2B | `aimee-gemma4-e2b` | All 7 engines (`serve`, `serve-radiance`, `serve-llamacpp`, `serve-sglang`, `serve-mlx`, `serve-strata`, `serve-basalt`) |
+| Gemma4 E4B | `aimee-gemma4-e4b` | All 7 engines |
+| Gemma4 12B | `aimee-gemma4-12b` | All 7 engines |
+| Gemma4 26B A4B | `aimee-gemma4-26b` | All 7 engines |
+| Qwen 3.8 27B | `aimee-qwen3-8-27b` | All 7 engines |
+| Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | All 7 engines |
 
 See [qualified profiles and installation](docs/usage.md). Model weights are
 supplied separately and are never committed here. Qwen consumes its complete

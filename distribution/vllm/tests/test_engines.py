@@ -8,6 +8,8 @@ from aimee_vllm.cli import command
 from aimee_vllm.engines import (
     ENGINES,
     EngineClient,
+    LlamaCppEngine,
+    PrefixCacheEngineClient,
     RadianceEngine,
     SUPPORTED_MODELS,
     VllmEngine,
@@ -30,12 +32,68 @@ class EngineRegistryTests(unittest.TestCase):
     def test_builtin_vllm_and_radiance_engines_are_registered(self):
         self.assertIsInstance(get_engine('vllm'), VllmEngine)
         self.assertIsInstance(get_engine('radiance'), RadianceEngine)
+        self.assertIsInstance(get_engine('llamacpp'), LlamaCppEngine)
+        for name, subcmd in (
+            ('sglang', 'serve-sglang'),
+            ('mlx', 'serve-mlx'),
+            ('strata', 'serve-strata'),
+            ('basalt', 'serve-basalt'),
+        ):
+            eng = get_engine(name)
+            self.assertIsInstance(eng, PrefixCacheEngineClient)
+            self.assertIs(engine_for_subcommand(subcmd), eng)
+            self.assertIn(subcmd, enrolled_subcommands())
         self.assertIs(engine_for_subcommand('serve'), get_engine('vllm'))
         self.assertIs(engine_for_subcommand('serve-radiance'), get_engine('radiance'))
+        self.assertIs(engine_for_subcommand('serve-llamacpp'), get_engine('llamacpp'))
         self.assertIn('connect-aimee', enrolled_subcommands())
         self.assertIn('serve', enrolled_subcommands())
         self.assertIn('serve-radiance', enrolled_subcommands())
+        self.assertIn('serve-llamacpp', enrolled_subcommands())
         self.assertEqual(len(SUPPORTED_MODELS), 6)
+
+    def test_prefix_cache_engines_build_commands_for_all_supported_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'serving.json'
+            for name, subcmd, default_url in (
+                ('sglang', 'serve-sglang', 'http://127.0.0.1:30000'),
+                ('mlx', 'serve-mlx', 'http://127.0.0.1:8080'),
+                ('strata', 'serve-strata', 'http://127.0.0.1:8080'),
+                ('basalt', 'serve-basalt', 'http://127.0.0.1:8080'),
+            ):
+                for adapter in SUPPORTED_MODELS:
+                    path.write_text(json.dumps({
+                        'engine': name,
+                        'adapter': adapter,
+                        name: {'store': 'all', 'limit_tokens': 4096, 'warm_on_cold': False},
+                    }))
+                    args, _ = command(path)
+                    self.assertEqual(args[:2], ['aimee-native', subcmd])
+                    self.assertEqual(args[args.index('--upstream-url') + 1], default_url)
+                    self.assertIn('--no-warm-on-cold', args)
+                    self.assertEqual(args[args.index('--model') + 1], adapter)
+
+    def test_llamacpp_engine_builds_command_for_all_supported_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'serving.json'
+            for adapter in SUPPORTED_MODELS:
+                path.write_text(json.dumps({
+                    'engine': 'llamacpp',
+                    'adapter': adapter,
+                    'llamacpp': {
+                        'listen': '127.0.0.1:8001',
+                        'llamacpp_url': 'http://127.0.0.1:8080',
+                        'slot_id': 1,
+                        'slot_save_dir': '/var/lib/aimee-native/slots',
+                        'store': 'all',
+                        'limit_tokens': 4096,
+                    },
+                }))
+                args, _ = command(path)
+                self.assertEqual(args[:2], ['aimee-native', 'serve-llamacpp'])
+                self.assertEqual(args[args.index('--slot-id') + 1], '1')
+                self.assertEqual(args[args.index('--slot-save-dir') + 1], '/var/lib/aimee-native/slots')
+                self.assertEqual(args[args.index('--model') + 1], adapter)
 
     def test_radiance_engine_builds_command_for_all_supported_models(self):
         with tempfile.TemporaryDirectory() as tmp:

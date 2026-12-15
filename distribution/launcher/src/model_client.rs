@@ -6,7 +6,10 @@
 //! engine code is replicated in client binaries.
 use aimee_native_launcher as native;
 use aimee_native_launcher::engine::{
-    self, RadianceArgs, VllmArgs, radiance::RadianceEngine,
+    self, LlamaCppArgs, PrefixCacheArgs, RadianceArgs, VllmArgs,
+    llamacpp::LlamaCppEngine,
+    prefix_cache::{BASALT_PROFILE, MLX_PROFILE, PrefixCacheEngine, SGLANG_PROFILE, STRATA_PROFILE},
+    radiance::RadianceEngine,
     vllm::{VllmEngine, VllmPluginBinding},
 };
 use anyhow::{Context, Result, ensure};
@@ -39,6 +42,16 @@ enum Action {
     Serve(VllmArgs),
     /// Serve an OpenAI-compatible native-memory bridge in front of a Radiance server.
     ServeRadiance(RadianceArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a llama.cpp (`llama-server`) instance.
+    ServeLlamacpp(LlamaCppArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of an SGLang server (RadixAttention).
+    ServeSglang(PrefixCacheArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of an MLX (`mlx_lm.server`) instance.
+    ServeMlx(PrefixCacheArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a Strata server.
+    ServeStrata(PrefixCacheArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a Basalt server (Blackwell).
+    ServeBasalt(PrefixCacheArgs),
     #[command(hide = true)]
     MemoryAgent {
         #[arg(long)]
@@ -48,6 +61,18 @@ enum Action {
         #[arg(long)]
         disk_budget: u64,
     },
+}
+
+fn open_enrolled_connection(connection_path: &PathBuf, memory: &PathBuf) -> Result<native::Config> {
+    let connection: native::Config = serde_json::from_slice(
+        &fs::read(connection_path).context("connect Aimee before starting serve")?,
+    )?;
+    ensure!(
+        fs::canonicalize(&connection.memory_root)? == fs::canonicalize(memory)?,
+        "connection belongs to another managed memory root"
+    );
+    native::thin_client::open(&connection)?;
+    Ok(connection)
 }
 
 fn main() -> Result<()> {
@@ -145,17 +170,34 @@ fn main() -> Result<()> {
             engine::run(&vllm, connection)?;
         }
         Action::ServeRadiance(args) => {
-            let connection: native::Config = serde_json::from_slice(
-                &fs::read(&connection_path)
-                    .context("connect Aimee before starting serve-radiance")?,
-            )?;
-            ensure!(
-                fs::canonicalize(&connection.memory_root)? == fs::canonicalize(&memory)?,
-                "connection belongs to another managed memory root"
-            );
-            native::thin_client::open(&connection)?;
+            let connection = open_enrolled_connection(&connection_path, &memory)?;
             let radiance = RadianceEngine::from_args(args, Some(binding.adapter));
             engine::run(&radiance, connection)?;
+        }
+        Action::ServeLlamacpp(args) => {
+            let connection = open_enrolled_connection(&connection_path, &memory)?;
+            let llamacpp = LlamaCppEngine::from_args(args, Some(binding.adapter));
+            engine::run(&llamacpp, connection)?;
+        }
+        Action::ServeSglang(args) => {
+            let connection = open_enrolled_connection(&connection_path, &memory)?;
+            let eng = PrefixCacheEngine::from_args(SGLANG_PROFILE, args, Some(binding.adapter));
+            engine::run(&eng, connection)?;
+        }
+        Action::ServeMlx(args) => {
+            let connection = open_enrolled_connection(&connection_path, &memory)?;
+            let eng = PrefixCacheEngine::from_args(MLX_PROFILE, args, Some(binding.adapter));
+            engine::run(&eng, connection)?;
+        }
+        Action::ServeStrata(args) => {
+            let connection = open_enrolled_connection(&connection_path, &memory)?;
+            let eng = PrefixCacheEngine::from_args(STRATA_PROFILE, args, Some(binding.adapter));
+            engine::run(&eng, connection)?;
+        }
+        Action::ServeBasalt(args) => {
+            let connection = open_enrolled_connection(&connection_path, &memory)?;
+            let eng = PrefixCacheEngine::from_args(BASALT_PROFILE, args, Some(binding.adapter));
+            engine::run(&eng, connection)?;
         }
     }
     Ok(())
