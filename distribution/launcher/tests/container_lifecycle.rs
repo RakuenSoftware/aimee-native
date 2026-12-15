@@ -5,7 +5,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Cursor, os::unix::fs::PermissionsExt, process::Command};
 
-fn release(sequence: u64) -> (Vec<u8>, Vec<u8>, [u8; 32], BTreeMap<String, Vec<u8>>) {
+type SignedReleaseFixture = (Vec<u8>, Vec<u8>, [u8; 32], BTreeMap<String, Vec<u8>>);
+
+fn release(sequence: u64) -> SignedReleaseFixture {
     let image = format!(
         "registry.example/aimee@sha256:{}",
         format!("{sequence:x}").repeat(64)

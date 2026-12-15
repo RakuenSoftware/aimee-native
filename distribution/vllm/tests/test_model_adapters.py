@@ -66,16 +66,17 @@ class DedicatedAdapterTests(unittest.TestCase):
                     adapter.call("memory_profile",**dict(fields,profile=altered))
 
     def test_qwen_private_seed_plan_handles_preemption_and_rejects_slot_aliasing(self):
-        adapter=self.adapter("qwen3-8-27b")
-        rows=[[False,0,3],[True,0,1],[True,40,2]]
-        self.assertTrue(adapter.call("seed_needed",requests=rows))
-        self.assertEqual(adapter.call("seed_plan",requests=rows,capacity=4),[1])
-        rows[1][1]=40
-        self.assertFalse(adapter.call("seed_needed",requests=rows))
-        self.assertEqual(adapter.call("seed_plan",requests=rows,capacity=4),[])
-        for invalid in ([[True,0,1],[True,0,1]],[[True,0,-1]],[[True,0,4]]):
-            with self.assertRaisesRegex(RuntimeError,"rejected"):
-                adapter.call("seed_plan",requests=invalid,capacity=4)
+        for name in ("qwen3-8-27b", "qwen4-35b-a3b"):
+            adapter=self.adapter(name)
+            rows=[[False,0,3],[True,0,1],[True,40,2]]
+            self.assertTrue(adapter.call("seed_needed",requests=rows))
+            self.assertEqual(adapter.call("seed_plan",requests=rows,capacity=4),[1])
+            rows[1][1]=40
+            self.assertFalse(adapter.call("seed_needed",requests=rows))
+            self.assertEqual(adapter.call("seed_plan",requests=rows,capacity=4),[])
+            for invalid in ([[True,0,1],[True,0,1]],[[True,0,-1]],[[True,0,4]]):
+                with self.assertRaisesRegex(RuntimeError,"rejected"):
+                    adapter.call("seed_plan",requests=invalid,capacity=4)
 
     def test_real_gemma_publication_is_owned_by_rust_and_readable(self):
         for name, count, global_heads in (("gemma4-12b",48,1),("gemma4-26b",30,2)):

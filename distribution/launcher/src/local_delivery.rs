@@ -98,10 +98,10 @@ fn compile(settings: &Settings, primitive: &primitive::Primitive, recipient: &st
     let deadline = Instant::now() + Duration::from_secs(1800);
     loop {
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                if let Ok(message) = fs::read_to_string(&diagnostic_path) {
-                    eprintln!("local native compiler failed: {}", message.chars().take(4096).collect::<String>());
-                }
+            if !status.success()
+                && let Ok(message) = fs::read_to_string(&diagnostic_path)
+            {
+                eprintln!("local native compiler failed: {}", message.chars().take(4096).collect::<String>());
             }
             let _ = fs::remove_file(&diagnostic_path);
             ensure!(status.success(), "local native preparation failed");

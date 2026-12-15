@@ -3,7 +3,30 @@
 use crate::Config;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
-use std::{fs::{self, OpenOptions}, io::Read, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::Path, time::Duration};
+use std::{fs::{self, OpenOptions}, io::Read, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, time::Duration};
+
+/// Resolve the Aimee thin-client profile directory from explicit CLI flag,
+/// `AIMEE_HOME`, or `~/.config/aimee[/profiles/<AIMEE_PROFILE>]`, rejecting
+/// relative paths and profile path-traversal attempts.
+pub fn resolve_aimee_home(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(home) = explicit.or_else(|| std::env::var_os("AIMEE_HOME").map(PathBuf::from)) {
+        ensure!(home.is_absolute(), "Aimee home must be an absolute path");
+        return Ok(home);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME or --aimee-home is required")?);
+    let mut path = home.join(".config/aimee");
+    if let Some(profile) = std::env::var_os("AIMEE_PROFILE") {
+        let profile = profile.to_string_lossy();
+        if !profile.trim().is_empty() {
+            ensure!(
+                profile != "." && profile != ".." && !profile.contains('/') && !profile.contains('\\'),
+                "invalid AIMEE_PROFILE"
+            );
+            path = path.join("profiles").join(profile.as_ref());
+        }
+    }
+    Ok(path)
+}
 
 pub struct Authorization {
     pub http: Client,
@@ -54,4 +77,18 @@ pub fn open(connection: &Config) -> Result<Authorization> {
         Err(error) => return Err(error.into()),
     }
     Ok(Authorization {http: builder.build()?, token, recipient})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_aimee_home_requires_absolute_explicit_path() {
+        assert_eq!(
+            resolve_aimee_home(Some(PathBuf::from("/etc/aimee-profile"))).unwrap(),
+            PathBuf::from("/etc/aimee-profile")
+        );
+        assert!(resolve_aimee_home(Some(PathBuf::from("relative/path"))).is_err());
+    }
 }

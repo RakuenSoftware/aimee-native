@@ -716,4 +716,70 @@ mod tests {
         });
         assert!(invalid.validate().is_err());
     }
+
+    #[test]
+    fn http_bridge_handles_routing_missing_model_and_fail_closed_authority() {
+        let (radiance_url, _mock) = spawn_mock_radiance();
+        let bridge_server = Server::http("127.0.0.1:0").expect("bind test bridge");
+        let bridge_addr = bridge_server.server_addr().to_ip().expect("bridge ip");
+        let bridge_url = format!("http://{bridge_addr}");
+
+        let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let state = Arc::new(Mutex::new(BankState::default()));
+        let conn = Arc::new(Config {
+            schema: 1,
+            endpoint: "https://127.0.0.1:1".into(), // guaranteed unreachable -> fail-closed 503
+            token_file: std::path::PathBuf::from("/nonexistent-token"),
+            memory_root: std::path::PathBuf::from("/tmp"),
+            ca_file: None,
+            client_identity: None,
+            connect_address: None,
+            thinclient_home: None,
+        });
+        let opts = Arc::new(RadianceServeOptions {
+            listen: bridge_addr.to_string(),
+            radiance_url,
+            default_model: None,
+            limit_tokens: 1024,
+            store: "all".into(),
+        });
+        let policy = Arc::new(MemoryPolicy::new("all", 1024).unwrap());
+
+        std::thread::spawn(move || {
+            for req in bridge_server.incoming_requests().take(4) {
+                let _ = handle_request(req, &http_bg, &state, &conn, &opts, &policy);
+            }
+        });
+
+        let client = Client::new();
+        // 1. Unsupported route -> 404
+        let r404 = client.get(format!("{bridge_url}/unknown")).send().unwrap();
+        assert_eq!(r404.status().as_u16(), 404);
+
+        // 2. Invalid JSON -> 400
+        let r_bad_json = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .body("{not json")
+            .send()
+            .unwrap();
+        assert_eq!(r_bad_json.status().as_u16(), 400);
+
+        // 3. Missing model field with no default -> 400
+        let r_no_model = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r_no_model.status().as_u16(), 400);
+
+        // 4. Unreachable Aimee authority -> fail-closed 503
+        let r503 = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .header("X-Aimee-Persona", "engineer")
+            .header("X-Aimee-Role", "reviewer")
+            .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r503.status().as_u16(), 503);
+    }
 }
