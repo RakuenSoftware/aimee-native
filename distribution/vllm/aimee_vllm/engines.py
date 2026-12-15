@@ -219,6 +219,83 @@ class RadianceEngine(EngineClient):
         return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}
 
 
+class LlamaCppEngine(EngineClient):
+    """Unmodified `llama.cpp` (`llama-server`) slot save/restore bridge backend."""
+
+    name = 'llamacpp'
+    subcommands = ('serve-llamacpp',)
+
+    def build_command(self, config_path: Path, config: dict, plugin_name: str) -> tuple[list[str], dict[str, str]]:
+        lc = config.get('llamacpp', {})
+        if not isinstance(lc, dict):
+            raise ValueError('llamacpp configuration must be an object')
+        listen = lc.get('listen', '127.0.0.1:8001')
+        llamacpp_url = lc.get('llamacpp_url', 'http://127.0.0.1:8080')
+        model = lc.get('model') or config.get('model') or config.get('adapter')
+        slot_id = lc.get('slot_id', 0)
+        slot_save_dir = lc.get('slot_save_dir')
+        store = lc.get('store', config.get('memory_store', 'all'))
+        limit_tokens = lc.get('limit_tokens', config.get('max_memory_tokens', 6144))
+        if type(slot_id) is not int or slot_id < 0:
+            raise ValueError('slot_id must be a non-negative integer')
+        if store not in ('user', 'kb', 'all'):
+            raise ValueError(f'unsupported memory store: {store}')
+        if type(limit_tokens) is not int or not 64 <= limit_tokens <= 8192:
+            raise ValueError('limit_tokens must be an integer between 64 and 8192')
+        args = [
+            'aimee-native', 'serve-llamacpp',
+            '--listen', str(listen),
+            '--llamacpp-url', str(llamacpp_url),
+            '--slot-id', str(slot_id),
+            '--store', store,
+            '--limit-tokens', str(limit_tokens),
+        ]
+        if slot_save_dir:
+            args += ['--slot-save-dir', str(slot_save_dir)]
+        if model:
+            args += ['--model', str(model)]
+        return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}
+
+
+class PrefixCacheEngineClient(EngineClient):
+    """Composable EngineClient for automatic prefix-caching OpenAI engines
+    (SGLang, MLX, Strata, and Basalt)."""
+
+    def __init__(self, name: str, subcommand: str, default_upstream_url: str):
+        self.name = name
+        self.subcommands = (subcommand,)
+        self.default_upstream_url = default_upstream_url
+
+    def build_command(self, config_path: Path, config: dict, plugin_name: str) -> tuple[list[str], dict[str, str]]:
+        section = config.get(self.name, {})
+        if not isinstance(section, dict):
+            raise ValueError(f'{self.name} configuration must be an object')
+        listen = section.get('listen', '127.0.0.1:8001')
+        upstream_url = section.get('upstream_url', self.default_upstream_url)
+        model = section.get('model') or config.get('model') or config.get('adapter')
+        store = section.get('store', config.get('memory_store', 'all'))
+        limit_tokens = section.get('limit_tokens', config.get('max_memory_tokens', 6144))
+        warm_on_cold = section.get('warm_on_cold', True)
+        if store not in ('user', 'kb', 'all'):
+            raise ValueError(f'unsupported memory store: {store}')
+        if type(limit_tokens) is not int or not 64 <= limit_tokens <= 8192:
+            raise ValueError('limit_tokens must be an integer between 64 and 8192')
+        if type(warm_on_cold) is not bool:
+            raise ValueError('warm_on_cold must be a boolean')
+        args = [
+            'aimee-native', self.subcommands[0],
+            '--listen', str(listen),
+            '--upstream-url', str(upstream_url),
+            '--store', store,
+            '--limit-tokens', str(limit_tokens),
+        ]
+        if not warm_on_cold:
+            args.append('--no-warm-on-cold')
+        if model:
+            args += ['--model', str(model)]
+        return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}
+
+
 ENGINES: dict[str, EngineClient] = {}
 
 
@@ -251,3 +328,8 @@ def enrolled_subcommands() -> tuple[str, ...]:
 
 register_engine(VllmEngine())
 register_engine(RadianceEngine())
+register_engine(LlamaCppEngine())
+register_engine(PrefixCacheEngineClient('sglang', 'serve-sglang', 'http://127.0.0.1:30000'))
+register_engine(PrefixCacheEngineClient('mlx', 'serve-mlx', 'http://127.0.0.1:8080'))
+register_engine(PrefixCacheEngineClient('strata', 'serve-strata', 'http://127.0.0.1:8080'))
+register_engine(PrefixCacheEngineClient('basalt', 'serve-basalt', 'http://127.0.0.1:8080'))

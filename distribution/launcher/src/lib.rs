@@ -19,6 +19,7 @@ pub mod local_delivery;
 pub mod local_publisher;
 pub mod primitive;
 pub mod model_broker;
+pub use engine::llamacpp;
 pub use engine::radiance;
 pub mod thin_client;
 pub mod runtime;
