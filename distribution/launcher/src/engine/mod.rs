@@ -13,10 +13,11 @@ pub mod vllm;
 use crate::Config;
 use crate::primitive::{FetchRequest, Primitive, fetch_request, validate_store};
 use anyhow::{Result, ensure};
-use clap::Args;
+use clap::{Args, Subcommand};
 use reqwest::blocking::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Canonical model adapters supported by Aimee Native across all inference engines.
@@ -127,6 +128,129 @@ pub struct PrefixCacheArgs {
     /// Skip the 1-token cold prefix warm-up call and warm lazily on the first turn.
     #[arg(long, default_value_t = false)]
     pub no_warm_on_cold: bool,
+}
+
+/// Shared per-model LRU cache of warm/saved native bank IDs, ordered from
+/// least-recently-used (front) to most-recently-used (back).
+pub struct ModelBankLru {
+    by_model: HashMap<String, Vec<String>>,
+    max_per_model: usize,
+}
+
+impl ModelBankLru {
+    pub fn with_capacity(max_per_model: usize) -> Self {
+        Self {
+            by_model: HashMap::new(),
+            max_per_model: max_per_model.max(1),
+        }
+    }
+
+    pub fn contains(&self, model: &str, bank_id: &str) -> bool {
+        self.by_model
+            .get(model)
+            .is_some_and(|banks| banks.iter().any(|id| id == bank_id))
+    }
+
+    pub fn touch(&mut self, model: &str, bank_id: &str) {
+        if let Some(banks) = self.by_model.get_mut(model)
+            && let Some(pos) = banks.iter().position(|id| id == bank_id)
+        {
+            let id = banks.remove(pos);
+            banks.push(id);
+        }
+    }
+
+    pub fn remove(&mut self, model: &str, bank_id: &str) {
+        if let Some(banks) = self.by_model.get_mut(model) {
+            banks.retain(|id| id != bank_id);
+        }
+    }
+
+    /// Record `bank_id` as most-recently-used for `model`, returning evicted LRU bank IDs.
+    pub fn record_and_evict(&mut self, model: &str, bank_id: String) -> Vec<String> {
+        let banks = self.by_model.entry(model.to_string()).or_default();
+        banks.retain(|id| id != &bank_id);
+        banks.push(bank_id);
+        let mut evicted = Vec::new();
+        while banks.len() > self.max_per_model {
+            evicted.push(banks.remove(0));
+        }
+        evicted
+    }
+}
+
+/// Shared CLI subcommands for all proxy-based inference engines, flattened into
+/// both `aimee-native` (`main.rs`) and `aimee-model-client` (`model_client.rs`).
+#[derive(Clone, Debug, Subcommand)]
+pub enum ProxyEngineCommand {
+    /// Serve an OpenAI-compatible native-memory bridge in front of a Radiance server.
+    ServeRadiance(RadianceArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a llama.cpp (`llama-server`) instance.
+    ServeLlamacpp(LlamaCppArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of an SGLang server (RadixAttention).
+    ServeSglang(PrefixCacheArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of an MLX (`mlx_lm.server`) instance.
+    ServeMlx(PrefixCacheArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a Strata server.
+    ServeStrata(PrefixCacheArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a Basalt server (Blackwell).
+    ServeBasalt(PrefixCacheArgs),
+}
+
+impl ProxyEngineCommand {
+    pub fn subcommand_name(&self) -> &'static str {
+        match self {
+            Self::ServeRadiance(_) => "serve-radiance",
+            Self::ServeLlamacpp(_) => "serve-llamacpp",
+            Self::ServeSglang(_) => "serve-sglang",
+            Self::ServeMlx(_) => "serve-mlx",
+            Self::ServeStrata(_) => "serve-strata",
+            Self::ServeBasalt(_) => "serve-basalt",
+        }
+    }
+
+    pub fn run(self, connection: Config, fallback_model: Option<String>) -> Result<()> {
+        match self {
+            Self::ServeRadiance(args) => {
+                run(&radiance::RadianceEngine::from_args(args, fallback_model), connection)
+            }
+            Self::ServeLlamacpp(args) => {
+                run(&llamacpp::LlamaCppEngine::from_args(args, fallback_model), connection)
+            }
+            Self::ServeSglang(args) => run(
+                &prefix_cache::PrefixCacheEngine::from_args(
+                    prefix_cache::SGLANG_PROFILE,
+                    args,
+                    fallback_model,
+                ),
+                connection,
+            ),
+            Self::ServeMlx(args) => run(
+                &prefix_cache::PrefixCacheEngine::from_args(
+                    prefix_cache::MLX_PROFILE,
+                    args,
+                    fallback_model,
+                ),
+                connection,
+            ),
+            Self::ServeStrata(args) => run(
+                &prefix_cache::PrefixCacheEngine::from_args(
+                    prefix_cache::STRATA_PROFILE,
+                    args,
+                    fallback_model,
+                ),
+                connection,
+            ),
+            Self::ServeBasalt(args) => run(
+                &prefix_cache::PrefixCacheEngine::from_args(
+                    prefix_cache::BASALT_PROFILE,
+                    args,
+                    fallback_model,
+                ),
+                connection,
+            ),
+        }
+    }
 }
 
 /// Shared CLI arguments for launching the vLLM engine.

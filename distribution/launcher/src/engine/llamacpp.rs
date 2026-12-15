@@ -9,14 +9,14 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, LlamaCppArgs, MemoryPolicy, compute_bank_identity, format_memory_text,
+    InferenceEngine, LlamaCppArgs, MemoryPolicy, ModelBankLru, compute_bank_identity,
+    format_memory_text,
 };
 use crate::Config;
 use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -140,9 +140,8 @@ pub fn attach_bank_to_request(body: &mut Value, bank_prefix: &str, slot_id: u32)
 }
 
 pub struct SlotBankState {
-    saved_by_model: HashMap<String, Vec<String>>,
+    lru: ModelBankLru,
     resident: Option<(String, String)>,
-    max_saved_per_model: usize,
 }
 
 impl Default for SlotBankState {
@@ -154,9 +153,8 @@ impl Default for SlotBankState {
 impl SlotBankState {
     pub fn with_capacity(max_saved_per_model: usize) -> Self {
         Self {
-            saved_by_model: HashMap::new(),
+            lru: ModelBankLru::with_capacity(max_saved_per_model),
             resident: None,
-            max_saved_per_model: max_saved_per_model.max(1),
         }
     }
 
@@ -167,40 +165,24 @@ impl SlotBankState {
     }
 
     fn is_saved(&self, model: &str, bank_id: &str) -> bool {
-        self.saved_by_model
-            .get(model)
-            .is_some_and(|banks| banks.iter().any(|id| id == bank_id))
+        self.lru.contains(model, bank_id)
     }
 
     fn touch(&mut self, model: &str, bank_id: &str) {
-        if let Some(banks) = self.saved_by_model.get_mut(model)
-            && let Some(pos) = banks.iter().position(|id| id == bank_id)
-        {
-            let id = banks.remove(pos);
-            banks.push(id);
-        }
+        self.lru.touch(model, bank_id);
         self.resident = Some((model.to_string(), bank_id.to_string()));
     }
 
     fn remove(&mut self, model: &str, bank_id: &str) {
-        if let Some(banks) = self.saved_by_model.get_mut(model) {
-            banks.retain(|id| id != bank_id);
-        }
+        self.lru.remove(model, bank_id);
         if self.is_resident(model, bank_id) {
             self.resident = None;
         }
     }
 
     fn record_and_evict(&mut self, model: &str, bank_id: String) -> Vec<String> {
-        let banks = self.saved_by_model.entry(model.to_string()).or_default();
-        banks.retain(|id| id != &bank_id);
-        banks.push(bank_id.clone());
-        self.resident = Some((model.to_string(), bank_id));
-        let mut evicted = Vec::new();
-        while banks.len() > self.max_saved_per_model {
-            evicted.push(banks.remove(0));
-        }
-        evicted
+        self.resident = Some((model.to_string(), bank_id.clone()));
+        self.lru.record_and_evict(model, bank_id)
     }
 }
 
@@ -369,10 +351,8 @@ pub fn serve_llamacpp(connection: Config, opts: LlamaCppServeOptions) -> Result<
 mod tests {
     use super::*;
     use crate::engine::SUPPORTED_MODELS;
-    use crate::engine::http_bridge::handle_bridge_request;
     use crate::primitive::{SourceRecord, SourceVersion};
     use std::sync::Arc;
-    use std::time::Duration;
     use tiny_http::{Method, Response, Server};
 
     fn sample_primitive(rev: &str) -> Primitive {
@@ -555,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn llamacpp_engine_validates_options_and_http_bridge_fails_closed() {
+    fn llamacpp_engine_validates_options() {
         let valid = LlamaCppEngine::new(LlamaCppServeOptions {
             listen: "127.0.0.1:8001".into(),
             llamacpp_url: "http://127.0.0.1:8080".into(),
@@ -568,69 +548,8 @@ mod tests {
         assert_eq!(valid.name(), "llamacpp");
         assert!(valid.validate().is_ok());
 
-        let mut bad_dir = valid.clone();
+        let mut bad_dir = valid;
         bad_dir.options.slot_save_dir = Some(PathBuf::from("relative/slots"));
         assert!(bad_dir.validate().is_err());
-
-        // HTTP bridge routing + fail-closed authority check.
-        let (llamacpp_url, _mock) = spawn_mock_llamacpp();
-        let bridge_server = Server::http("127.0.0.1:0").unwrap();
-        let bridge_addr = bridge_server.server_addr().to_ip().unwrap();
-        let bridge_url = format!("http://{bridge_addr}");
-
-        let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
-        let conn = Config {
-            schema: 1,
-            endpoint: "https://127.0.0.1:1".into(),
-            token_file: PathBuf::from("/nonexistent-token"),
-            memory_root: PathBuf::from("/tmp"),
-            ca_file: None,
-            client_identity: None,
-            connect_address: None,
-            thinclient_home: None,
-        };
-        let backend = LlamaCppBridgeBackend {
-            opts: LlamaCppServeOptions {
-                listen: bridge_addr.to_string(),
-                llamacpp_url,
-                default_model: None,
-                slot_id: 0,
-                slot_save_dir: None,
-                limit_tokens: 1024,
-                store: "all".into(),
-            },
-            state: Mutex::new(SlotBankState::default()),
-        };
-        let policy = MemoryPolicy::new("all", 1024).unwrap();
-
-        std::thread::spawn(move || {
-            for req in bridge_server.incoming_requests().take(4) {
-                let _ = handle_bridge_request(req, &http_bg, &conn, &policy, &backend);
-            }
-        });
-
-        let client = Client::new();
-        assert_eq!(client.get(format!("{bridge_url}/v1/models")).send().unwrap().status().as_u16(), 200);
-        assert_eq!(client.get(format!("{bridge_url}/unknown")).send().unwrap().status().as_u16(), 404);
-        assert_eq!(
-            client
-                .post(format!("{bridge_url}/v1/chat/completions"))
-                .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            400
-        );
-        assert_eq!(
-            client
-                .post(format!("{bridge_url}/v1/chat/completions"))
-                .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            503
-        );
     }
 }

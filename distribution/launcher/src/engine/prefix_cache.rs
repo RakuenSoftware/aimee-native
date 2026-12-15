@@ -11,14 +11,14 @@
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::llamacpp::{attach_bank_to_request, render_bank_prefix};
 use super::{
-    InferenceEngine, MemoryPolicy, PrefixCacheArgs, compute_bank_identity, format_memory_text,
+    InferenceEngine, MemoryPolicy, ModelBankLru, PrefixCacheArgs, compute_bank_identity,
+    format_memory_text,
 };
 use crate::Config;
 use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Maximum number of warmed prefix bank IDs tracked per model in LRU order.
@@ -137,10 +137,7 @@ pub fn attach_prefix_to_request(body: &mut Value, bank_prefix: &str) {
     }
 }
 
-pub struct WarmPrefixState {
-    warm_by_model: HashMap<String, Vec<String>>,
-    max_warm_per_model: usize,
-}
+pub struct WarmPrefixState(ModelBankLru);
 
 impl Default for WarmPrefixState {
     fn default() -> Self {
@@ -150,34 +147,19 @@ impl Default for WarmPrefixState {
 
 impl WarmPrefixState {
     pub fn with_capacity(max_warm_per_model: usize) -> Self {
-        Self {
-            warm_by_model: HashMap::new(),
-            max_warm_per_model: max_warm_per_model.max(1),
-        }
+        Self(ModelBankLru::with_capacity(max_warm_per_model))
     }
 
     fn contains(&self, model: &str, bank_id: &str) -> bool {
-        self.warm_by_model
-            .get(model)
-            .is_some_and(|banks| banks.iter().any(|id| id == bank_id))
+        self.0.contains(model, bank_id)
     }
 
     fn touch(&mut self, model: &str, bank_id: &str) {
-        if let Some(banks) = self.warm_by_model.get_mut(model)
-            && let Some(pos) = banks.iter().position(|id| id == bank_id)
-        {
-            let id = banks.remove(pos);
-            banks.push(id);
-        }
+        self.0.touch(model, bank_id);
     }
 
     fn record(&mut self, model: &str, bank_id: String) {
-        let banks = self.warm_by_model.entry(model.to_string()).or_default();
-        banks.retain(|id| id != &bank_id);
-        banks.push(bank_id);
-        while banks.len() > self.max_warm_per_model {
-            banks.remove(0);
-        }
+        let _ = self.0.record_and_evict(model, bank_id);
     }
 }
 
@@ -297,11 +279,8 @@ pub fn serve_prefix_cache(connection: Config, opts: PrefixCacheServeOptions) -> 
 mod tests {
     use super::*;
     use crate::engine::SUPPORTED_MODELS;
-    use crate::engine::http_bridge::handle_bridge_request;
     use crate::primitive::{SourceRecord, SourceVersion};
-    use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::Duration;
     use tiny_http::{Method, Response, Server};
 
     fn sample_primitive(rev: &str) -> Primitive {
@@ -399,67 +378,5 @@ mod tests {
         assert!(req.get("id_slot").is_none());
         assert!(req.get("cache_prompt").is_none());
         assert_eq!(req["messages"][0]["role"], "system");
-    }
-
-    #[test]
-    fn prefix_cache_http_bridge_proxies_models_and_fails_closed_on_authority_outage() {
-        let (upstream_url, _warmed) = spawn_mock_prefix_server();
-        let bridge = Server::http("127.0.0.1:0").unwrap();
-        let addr = bridge.server_addr().to_ip().unwrap();
-        let bridge_url = format!("http://{addr}");
-
-        let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
-        let conn = Config {
-            schema: 1,
-            endpoint: "https://127.0.0.1:1".into(),
-            token_file: PathBuf::from("/nonexistent-token"),
-            memory_root: PathBuf::from("/tmp"),
-            ca_file: None,
-            client_identity: None,
-            connect_address: None,
-            thinclient_home: None,
-        };
-        let backend = PrefixCacheBridgeBackend {
-            opts: PrefixCacheServeOptions {
-                profile: BASALT_PROFILE,
-                listen: addr.to_string(),
-                upstream_url,
-                default_model: None,
-                limit_tokens: 1024,
-                store: "all".into(),
-                warm_on_cold: true,
-            },
-            state: Mutex::new(WarmPrefixState::default()),
-        };
-        let policy = MemoryPolicy::new("all", 1024).unwrap();
-
-        std::thread::spawn(move || {
-            for req in bridge.incoming_requests().take(3) {
-                let _ = handle_bridge_request(req, &http_bg, &conn, &policy, &backend);
-            }
-        });
-
-        let client = Client::new();
-        assert_eq!(client.get(format!("{bridge_url}/v1/models")).send().unwrap().status().as_u16(), 200);
-        assert_eq!(
-            client
-                .post(format!("{bridge_url}/v1/chat/completions"))
-                .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            400
-        );
-        assert_eq!(
-            client
-                .post(format!("{bridge_url}/v1/chat/completions"))
-                .json(&json!({"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}]}))
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            503
-        );
     }
 }

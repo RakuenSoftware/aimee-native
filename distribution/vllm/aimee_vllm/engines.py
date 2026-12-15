@@ -188,112 +188,86 @@ class VllmEngine(EngineClient):
         return args, env
 
 
-class RadianceEngine(EngineClient):
-    """Radiance native-bank HTTP bridge backend."""
+class BridgeEngineClient(EngineClient):
+    """Shared base for OpenAI HTTP bridge engines launched via `aimee-native`."""
 
-    name = 'radiance'
-    subcommands = ('serve-radiance',)
+    url_flag: str = '--upstream-url'
+    url_key: str = 'upstream_url'
+    default_url: str = 'http://127.0.0.1:8080'
 
-    def build_command(self, config_path: Path, config: dict, plugin_name: str) -> tuple[list[str], dict[str, str]]:
-        rad = config.get('radiance', {})
-        if not isinstance(rad, dict):
-            raise ValueError('radiance configuration must be an object')
-        listen = rad.get('listen', '127.0.0.1:8001')
-        radiance_url = rad.get('radiance_url', 'http://127.0.0.1:8000')
-        model = rad.get('model') or config.get('model') or config.get('adapter')
-        store = rad.get('store', config.get('memory_store', 'all'))
-        limit_tokens = rad.get('limit_tokens', config.get('max_memory_tokens', 6144))
-        if store not in ('user', 'kb', 'all'):
-            raise ValueError(f'unsupported memory store: {store}')
-        if type(limit_tokens) is not int or not 64 <= limit_tokens <= 8192:
-            raise ValueError('limit_tokens must be an integer between 64 and 8192')
-        args = [
-            'aimee-native', 'serve-radiance',
-            '--listen', str(listen),
-            '--radiance-url', str(radiance_url),
-            '--store', store,
-            '--limit-tokens', str(limit_tokens),
-        ]
-        if model:
-            args += ['--model', str(model)]
-        return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}
-
-
-class LlamaCppEngine(EngineClient):
-    """Unmodified `llama.cpp` (`llama-server`) slot save/restore bridge backend."""
-
-    name = 'llamacpp'
-    subcommands = ('serve-llamacpp',)
-
-    def build_command(self, config_path: Path, config: dict, plugin_name: str) -> tuple[list[str], dict[str, str]]:
-        lc = config.get('llamacpp', {})
-        if not isinstance(lc, dict):
-            raise ValueError('llamacpp configuration must be an object')
-        listen = lc.get('listen', '127.0.0.1:8001')
-        llamacpp_url = lc.get('llamacpp_url', 'http://127.0.0.1:8080')
-        model = lc.get('model') or config.get('model') or config.get('adapter')
-        slot_id = lc.get('slot_id', 0)
-        slot_save_dir = lc.get('slot_save_dir')
-        store = lc.get('store', config.get('memory_store', 'all'))
-        limit_tokens = lc.get('limit_tokens', config.get('max_memory_tokens', 6144))
-        if type(slot_id) is not int or slot_id < 0:
-            raise ValueError('slot_id must be a non-negative integer')
-        if store not in ('user', 'kb', 'all'):
-            raise ValueError(f'unsupported memory store: {store}')
-        if type(limit_tokens) is not int or not 64 <= limit_tokens <= 8192:
-            raise ValueError('limit_tokens must be an integer between 64 and 8192')
-        args = [
-            'aimee-native', 'serve-llamacpp',
-            '--listen', str(listen),
-            '--llamacpp-url', str(llamacpp_url),
-            '--slot-id', str(slot_id),
-            '--store', store,
-            '--limit-tokens', str(limit_tokens),
-        ]
-        if slot_save_dir:
-            args += ['--slot-save-dir', str(slot_save_dir)]
-        if model:
-            args += ['--model', str(model)]
-        return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}
-
-
-class PrefixCacheEngineClient(EngineClient):
-    """Composable EngineClient for automatic prefix-caching OpenAI engines
-    (SGLang, MLX, Strata, and Basalt)."""
-
-    def __init__(self, name: str, subcommand: str, default_upstream_url: str):
-        self.name = name
-        self.subcommands = (subcommand,)
-        self.default_upstream_url = default_upstream_url
+    def extra_args(self, section: dict) -> list[str]:
+        return []
 
     def build_command(self, config_path: Path, config: dict, plugin_name: str) -> tuple[list[str], dict[str, str]]:
         section = config.get(self.name, {})
         if not isinstance(section, dict):
             raise ValueError(f'{self.name} configuration must be an object')
         listen = section.get('listen', '127.0.0.1:8001')
-        upstream_url = section.get('upstream_url', self.default_upstream_url)
+        upstream_url = section.get(self.url_key, self.default_url)
         model = section.get('model') or config.get('model') or config.get('adapter')
         store = section.get('store', config.get('memory_store', 'all'))
         limit_tokens = section.get('limit_tokens', config.get('max_memory_tokens', 6144))
-        warm_on_cold = section.get('warm_on_cold', True)
         if store not in ('user', 'kb', 'all'):
             raise ValueError(f'unsupported memory store: {store}')
         if type(limit_tokens) is not int or not 64 <= limit_tokens <= 8192:
             raise ValueError('limit_tokens must be an integer between 64 and 8192')
-        if type(warm_on_cold) is not bool:
-            raise ValueError('warm_on_cold must be a boolean')
         args = [
             'aimee-native', self.subcommands[0],
             '--listen', str(listen),
-            '--upstream-url', str(upstream_url),
+            self.url_flag, str(upstream_url),
             '--store', store,
             '--limit-tokens', str(limit_tokens),
+            *self.extra_args(section),
         ]
-        if not warm_on_cold:
-            args.append('--no-warm-on-cold')
         if model:
             args += ['--model', str(model)]
         return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}
+
+
+class RadianceEngine(BridgeEngineClient):
+    """Radiance native-bank HTTP bridge backend."""
+
+    name = 'radiance'
+    subcommands = ('serve-radiance',)
+    url_flag = '--radiance-url'
+    url_key = 'radiance_url'
+    default_url = 'http://127.0.0.1:8000'
+
+
+class LlamaCppEngine(BridgeEngineClient):
+    """Unmodified `llama.cpp` (`llama-server`) slot save/restore bridge backend."""
+
+    name = 'llamacpp'
+    subcommands = ('serve-llamacpp',)
+    url_flag = '--llamacpp-url'
+    url_key = 'llamacpp_url'
+    default_url = 'http://127.0.0.1:8080'
+
+    def extra_args(self, section: dict) -> list[str]:
+        slot_id = section.get('slot_id', 0)
+        if type(slot_id) is not int or slot_id < 0:
+            raise ValueError('slot_id must be a non-negative integer')
+        args = ['--slot-id', str(slot_id)]
+        slot_save_dir = section.get('slot_save_dir')
+        if slot_save_dir:
+            args += ['--slot-save-dir', str(slot_save_dir)]
+        return args
+
+
+class PrefixCacheEngineClient(BridgeEngineClient):
+    """Composable EngineClient for automatic prefix-caching OpenAI engines
+    (SGLang, MLX, Strata, and Basalt)."""
+
+    def __init__(self, name: str, subcommand: str, default_upstream_url: str):
+        self.name = name
+        self.subcommands = (subcommand,)
+        self.default_url = default_upstream_url
+
+    def extra_args(self, section: dict) -> list[str]:
+        warm_on_cold = section.get('warm_on_cold', True)
+        if type(warm_on_cold) is not bool:
+            raise ValueError('warm_on_cold must be a boolean')
+        return [] if warm_on_cold else ['--no-warm-on-cold']
 
 
 ENGINES: dict[str, EngineClient] = {}

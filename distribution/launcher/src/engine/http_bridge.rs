@@ -215,3 +215,107 @@ pub fn handle_bridge_request<B: BridgeBackend>(
     ))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TestBackend {
+        upstream: String,
+    }
+
+    impl BridgeBackend for TestBackend {
+        fn display_name(&self) -> &str {
+            "TestEngine"
+        }
+        fn upstream_url(&self) -> &str {
+            &self.upstream
+        }
+        fn default_model(&self) -> Option<&str> {
+            None
+        }
+        fn extra_get_routes(&self) -> &[&str] {
+            &["/slots"]
+        }
+        fn prepare_and_attach(
+            &self,
+            _http: &Client,
+            _model: &str,
+            _primitive: &Primitive,
+            _body: &mut Value,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shared_http_bridge_proxies_get_routes_validates_inputs_and_fails_closed() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}", upstream.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for req in upstream.incoming_requests().take(2) {
+                let _ = req.respond(Response::from_string(r#"{"ok":true}"#));
+            }
+        });
+
+        let bridge = Server::http("127.0.0.1:0").unwrap();
+        let bridge_url = format!("http://{}", bridge.server_addr().to_ip().unwrap());
+        let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let conn = Config {
+            schema: 1,
+            endpoint: "https://127.0.0.1:1".into(),
+            token_file: PathBuf::from("/nonexistent-token"),
+            memory_root: PathBuf::from("/tmp"),
+            ca_file: None,
+            client_identity: None,
+            connect_address: None,
+            thinclient_home: None,
+        };
+        let policy = MemoryPolicy::new("all", 1024).unwrap();
+        let backend = TestBackend { upstream: upstream_url };
+
+        std::thread::spawn(move || {
+            for req in bridge.incoming_requests().take(6) {
+                let _ = handle_bridge_request(req, &http_bg, &conn, &policy, &backend);
+            }
+        });
+
+        let client = Client::new();
+        assert_eq!(client.get(format!("{bridge_url}/v1/models")).send().unwrap().status().as_u16(), 200);
+        assert_eq!(client.get(format!("{bridge_url}/slots")).send().unwrap().status().as_u16(), 200);
+        assert_eq!(client.get(format!("{bridge_url}/unknown")).send().unwrap().status().as_u16(), 404);
+        assert_eq!(
+            client
+                .post(format!("{bridge_url}/v1/chat/completions"))
+                .body("{invalid")
+                .send()
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            client
+                .post(format!("{bridge_url}/v1/chat/completions"))
+                .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            client
+                .post(format!("{bridge_url}/v1/chat/completions"))
+                .header("X-Aimee-Persona", "engineer")
+                .header("X-Aimee-Role", "reviewer")
+                .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .unwrap()
+                .status()
+                .as_u16(),
+            503
+        );
+    }
+}
