@@ -1,21 +1,18 @@
-#[cfg(any(
-    all(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b"),
-    all(feature="adapter-gemma4-12b",feature="adapter-qwen3-8-27b"),
-    all(feature="adapter-gemma4-12b",feature="adapter-qwen4-35b-a3b"),
-    all(feature="adapter-gemma4-12b",feature="adapter-gemma4-e2b"),
-    all(feature="adapter-gemma4-12b",feature="adapter-gemma4-e4b"),
-    all(feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b"),
-    all(feature="adapter-gemma4-26b",feature="adapter-qwen4-35b-a3b"),
-    all(feature="adapter-gemma4-26b",feature="adapter-gemma4-e2b"),
-    all(feature="adapter-gemma4-26b",feature="adapter-gemma4-e4b"),
-    all(feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b"),
-    all(feature="adapter-qwen3-8-27b",feature="adapter-gemma4-e2b"),
-    all(feature="adapter-qwen3-8-27b",feature="adapter-gemma4-e4b"),
-    all(feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b"),
-    all(feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e4b"),
-    all(feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b")
-))]
-compile_error!("A release library contains exactly one model adapter");
+const SELECTED_ADAPTER_COUNT: usize = cfg!(feature = "adapter-gemma4-12b") as usize
+    + cfg!(feature = "adapter-gemma4-26b") as usize
+    + cfg!(feature = "adapter-qwen3-8-27b") as usize
+    + cfg!(feature = "adapter-qwen4-35b-a3b") as usize
+    + cfg!(feature = "adapter-gemma4-e2b") as usize
+    + cfg!(feature = "adapter-gemma4-e4b") as usize;
+const _: () = assert!(
+    SELECTED_ADAPTER_COUNT <= 1,
+    "A release library contains at most one model adapter"
+);
+
+mod abi;
+pub mod base;
+mod publication;
+
 #[cfg(any(feature="adapter-gemma4-12b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
 pub mod gemma4_12b;
 #[cfg(any(feature="adapter-gemma4-26b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
@@ -28,8 +25,6 @@ pub mod qwen4_35b_a3b;
 pub mod gemma4_e2b;
 #[cfg(any(feature="adapter-gemma4-e4b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
 pub mod gemma4_e4b;
-mod abi;
-mod publication;
 #[cfg(all(test,not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
 mod tests {
     use super::*;
