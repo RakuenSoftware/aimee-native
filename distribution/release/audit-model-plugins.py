@@ -13,10 +13,10 @@ import subprocess
 import tempfile
 import zipfile
 
-MODELS = {"gemma4-12b":"aimee_gemma4_12b", "gemma4-26b":"aimee_gemma4_26b", "qwen3-8-27b":"aimee_qwen3_8_27b", "qwen4-35b-a3b":"aimee_qwen4_35b_a3b", "gemma4-e2b":"aimee_gemma4_e2b", "gemma4-e4b":"aimee_gemma4_e4b"}
+from model_plugin_layout import MODELS
 
 
-def audit(root, models=("gemma4-e2b","gemma4-e4b","gemma4-12b","gemma4-26b","qwen3-8-27b","qwen4-35b-a3b")):
+def audit(root, models=tuple(MODELS)):
     selected={name:MODELS[name] for name in models}
     reports=[]
     owned=set()
