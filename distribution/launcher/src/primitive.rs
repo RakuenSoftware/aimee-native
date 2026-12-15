@@ -16,11 +16,85 @@ pub struct SourceVersion {
     pub record_revision: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct NativeSourceVersion {
+    commit: String,
+    operation: u64,
+    belief: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct NativeSource {
+    entity: String,
+    field: String,
+    #[serde(default)]
+    selector: String,
+    version: NativeSourceVersion,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum WireSourceRecord {
+    Legacy {
+        #[serde(default)]
+        id: u64,
+        content: String,
+        version: SourceVersion,
+    },
+    NativeTyped {
+        native_source: NativeSource,
+        text: String,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(from = "WireSourceRecord")]
 pub struct SourceRecord {
     pub id: u64,
     pub content: String,
     pub version: SourceVersion,
+}
+
+impl From<WireSourceRecord> for SourceRecord {
+    fn from(wire: WireSourceRecord) -> Self {
+        match wire {
+            WireSourceRecord::Legacy { id, content, version } => Self { id, content, version },
+            WireSourceRecord::NativeTyped { native_source, text } => {
+                let record_id = if native_source.selector.is_empty() {
+                    native_source.field
+                } else {
+                    format!("{}:{}", native_source.field, native_source.selector)
+                };
+                let record_revision = format!(
+                    "{}/{}@{}",
+                    native_source.version.commit,
+                    native_source.version.operation,
+                    native_source.version.belief
+                );
+                Self {
+                    id: 0,
+                    content: text,
+                    version: SourceVersion {
+                        schema_version: 1,
+                        owner_id: native_source.entity,
+                        record_id,
+                        record_revision,
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn is_lowercase_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+            }
+        })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -39,28 +113,22 @@ impl Primitive {
         let mut seen = HashSet::new();
         for record in &self.records {
             let v = &record.version;
-            ensure!(record.id > 0 && !record.content.is_empty(), "invalid source record");
+            ensure!(!record.content.is_empty(), "invalid source record");
             ensure!(record.content.len() <= 1 << 20, "source record exceeds limit");
-            ensure!(
-                v.schema_version == 1 && v.record_id == record.id.to_string(),
-                "source revision does not match record"
-            );
-            ensure!(
-                v.owner_id.len() == 36
-                    && v.owner_id.bytes().enumerate().all(|(i, b)| {
-                        if matches!(i, 8 | 13 | 18 | 23) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
-                        }
-                    }),
-                "invalid source owner"
-            );
-            ensure!(
-                !v.record_revision.is_empty()
-                    && v.record_revision.bytes().all(|b| b.is_ascii_digit()),
-                "invalid source revision"
-            );
+            ensure!(v.schema_version == 1, "source revision does not match record");
+            ensure!(is_lowercase_uuid(&v.owner_id), "invalid source owner");
+            ensure!(!v.record_id.is_empty(), "invalid source record");
+            ensure!(!v.record_revision.is_empty(), "invalid source revision");
+            if record.id > 0 {
+                ensure!(
+                    v.record_id == record.id.to_string(),
+                    "source revision does not match record"
+                );
+                ensure!(
+                    v.record_revision.bytes().all(|b| b.is_ascii_digit()),
+                    "invalid source revision"
+                );
+            }
             ensure!(
                 seen.insert((v.owner_id.as_str(), v.record_id.as_str())),
                 "duplicate source record"
@@ -257,5 +325,64 @@ mod tests {
         assert_eq!(b["limit_tokens"], 2048);
         assert_eq!(b["store"], "kb");
         assert!(b.get("task_hint").is_none());
+    }
+
+    #[test]
+    fn accepts_native_typed_fact_rows_and_rejects_duplicates() {
+        let payload = r#"{
+            "schema": 1,
+            "records": [
+                {
+                    "id": 7,
+                    "content": "ordinary L3 memory",
+                    "version": {
+                        "schema_version": 1,
+                        "owner_id": "00000000-0000-0000-0000-000000000001",
+                        "record_id": "7",
+                        "record_revision": "3"
+                    }
+                },
+                {
+                    "native_source": {
+                        "entity": "00000000-0000-0000-0000-000000000002",
+                        "field": "memory/fact",
+                        "selector": "fact-a",
+                        "version": {
+                            "commit": "00000000-0000-0000-0000-0000000000aa",
+                            "operation": 1,
+                            "belief": 42
+                        }
+                    },
+                    "text": "Source-bound Model interpretation: zenogias desktop release tool."
+                },
+                {
+                    "native_source": {
+                        "entity": "00000000-0000-0000-0000-000000000002",
+                        "field": "memory/fact",
+                        "selector": "fact-b",
+                        "version": {
+                            "commit": "00000000-0000-0000-0000-0000000000bb",
+                            "operation": 2,
+                            "belief": 43
+                        }
+                    },
+                    "text": "Second distinct fact on same entity."
+                }
+            ]
+        }"#;
+        let p: Primitive = serde_json::from_str(payload).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.records.len(), 3);
+        assert_eq!(p.records[1].version.owner_id, "00000000-0000-0000-0000-000000000002");
+        assert_eq!(p.records[1].version.record_id, "memory/fact:fact-a");
+        assert_eq!(p.records[1].version.record_revision, "00000000-0000-0000-0000-0000000000aa/1@42");
+
+        let mut dup = p.clone();
+        dup.records.push(p.records[1].clone());
+        assert!(dup.validate().is_err());
+
+        let mut bad_owner = p.clone();
+        bad_owner.records[1].version.owner_id = "not-a-uuid".into();
+        assert!(bad_owner.validate().is_err());
     }
 }
