@@ -338,12 +338,10 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
     }
 
     out.push_str("\nCommands ([R]=in-runtime read, [W]=in-runtime memory write, [P]=client passthrough):\n");
-    let mut has_memory_store = false;
     for c in &bank.commands {
         let tag = if c.execution == "runtime_read" {
             "R"
         } else if c.method == "memory.store" {
-            has_memory_store = true;
             "W"
         } else {
             "P"
@@ -355,20 +353,10 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
         }
     }
 
-    if has_memory_store {
-        out.push_str("\nMemory Persistence:\n");
-        out.push_str("- When you establish a durable project fact, architectural decision, verified root cause, user preference, or environment detail worth keeping across sessions, persist it immediately via `aimee_cli` with `memory store` (`args: [\"short_snake_key\", \"concise self-contained fact\"]`).\n");
-        out.push_str("- Skip ephemeral command output and do not duplicate facts already in Slot 2.\n");
-    }
-
-    let mut has_store_exemplar = false;
-    if !bank.exemplars.is_empty() || has_memory_store {
+    if !bank.exemplars.is_empty() {
         out.push_str("\nExamples:\n");
         for ex in &bank.exemplars {
             let short_cmd = ex.cmd.strip_prefix("aimee ").unwrap_or(&ex.cmd);
-            if short_cmd == "memory store" {
-                has_store_exemplar = true;
-            }
             let args_json = serde_json::to_string(&ex.args).unwrap_or_else(|_| "[]".into());
             match dialect {
                 ModelToolDialect::QwenXml => out.push_str(&format!(
@@ -382,20 +370,6 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
                 ModelToolDialect::GenericJson => out.push_str(&format!(
                     "- {}: {{\"command\":\"{short_cmd}\",\"args\":{args_json}}}\n",
                     ex.intent
-                )),
-            }
-        }
-        if has_memory_store && !has_store_exemplar {
-            let args_json = r#"["build_target_note","Concise durable fact or decision"]"#;
-            match dialect {
-                ModelToolDialect::QwenXml => out.push_str(&format!(
-                    "- persist a durable project fact or decision: <tool_call><function=aimee_cli><parameter=command>memory store</parameter><parameter=args>{args_json}</parameter></function></tool_call>\n"
-                )),
-                ModelToolDialect::Gemma4 => out.push_str(&format!(
-                    "- persist a durable project fact or decision: <|tool_call>call:aimee_cli{{command:\"memory store\",args:{args_json}}}<tool_call|>\n"
-                )),
-                ModelToolDialect::GenericJson => out.push_str(&format!(
-                    "- persist a durable project fact or decision: {{\"command\":\"memory store\",\"args\":{args_json}}}\n"
                 )),
             }
         }
@@ -985,38 +959,20 @@ pub fn build_memory_store_payload(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Personal (`store: "user"`) memory rejects top-level `project`/`workspace`
-    // ("unsupported personal runtime project"); scope personal memories with a
-    // leading `[<project>] ` tag so `/v1/native/primitive` project filtering
-    // matches them cleanly without cross-project leakage.
-    let final_content = if effective_store == "user" {
-        if let Some(p) = effective_project {
-            if content.starts_with('[') {
-                content
-            } else {
-                format!("[{p}] {content}")
-            }
-        } else {
-            content
-        }
-    } else {
-        content
-    };
-
     let mut payload = json!({
         "key": key,
-        "content": final_content,
+        "content": content,
         "tier": tier.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("L2"),
         "kind": kind.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("fact"),
         "store": effective_store,
     });
-    if effective_store != "user" {
-        if let Some(p) = effective_project {
-            payload["project"] = Value::String(p.to_string());
-        }
-        if let Some(w) = workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            payload["workspace"] = Value::String(w.to_string());
-        }
+    if let Some(p) = effective_project {
+        payload["project"] = Value::String(p.to_string());
+    }
+    if effective_store != "user"
+        && let Some(w) = workspace.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        payload["workspace"] = Value::String(w.to_string());
     }
     if let Some(sc) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         payload["scope"] = Value::String(sc.to_string());
@@ -1282,6 +1238,17 @@ mod tests {
             execution: "passthrough".into(),
         });
 
+        bank.exemplars.push(NativeToolExemplar {
+            intent: "persist a durable project fact or decision".into(),
+            cmd: "aimee memory store".into(),
+            args: vec![
+                "build_target_note".into(),
+                "Concise durable fact or decision".into(),
+            ],
+            then: None,
+            execution: "passthrough".into(),
+        });
+
         let store_cmd = bank.lookup("memory store").unwrap();
         assert!(is_runtime_executable(store_cmd));
         let git_cmd = bank.lookup("git").unwrap();
@@ -1289,7 +1256,7 @@ mod tests {
 
         let qwen_text = render_tool_bank_for_model("qwen4-unbound-iq6r", &bank);
         assert!(qwen_text.contains("- memory store <key> <value> [W] — Store a memory"));
-        assert!(qwen_text.contains("Memory Persistence:"));
+        assert!(!qwen_text.contains("Memory Persistence:"));
         assert!(qwen_text.contains("<parameter=command>memory store</parameter>"));
 
         let payload = build_memory_store_payload(
@@ -1308,11 +1275,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(payload["key"], "earthbound_tiles");
-        assert_eq!(payload["content"], "[earthbound] Retail tiles are 8x8");
+        assert_eq!(payload["content"], "Retail tiles are 8x8");
         assert_eq!(payload["tier"], "L2");
         assert_eq!(payload["kind"], "decision");
         assert_eq!(payload["store"], "user");
-        assert!(payload.get("project").is_none());
+        assert_eq!(payload["project"], "earthbound");
         assert!(payload.get("workspace").is_none());
         assert_eq!(payload["cwd"], "/home/virant/dev/earthbound");
 
