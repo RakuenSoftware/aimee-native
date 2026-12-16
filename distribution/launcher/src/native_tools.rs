@@ -337,9 +337,17 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
         }
     }
 
-    out.push_str("\nCommands ([R]=read, [P]=session/write):\n");
+    out.push_str("\nCommands ([R]=in-runtime read, [W]=in-runtime memory write, [P]=client passthrough):\n");
+    let mut has_memory_store = false;
     for c in &bank.commands {
-        let tag = if c.execution == "runtime_read" { "R" } else { "P" };
+        let tag = if c.execution == "runtime_read" {
+            "R"
+        } else if c.method == "memory.store" {
+            has_memory_store = true;
+            "W"
+        } else {
+            "P"
+        };
         let short_cmd = c.cmd.strip_prefix("aimee ").unwrap_or(&c.cmd);
         match c.usage.as_deref().filter(|u| !u.is_empty()) {
             Some(u) => out.push_str(&format!("- {short_cmd} {u} [{tag}] — {}\n", c.summary)),
@@ -347,10 +355,20 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
         }
     }
 
-    if !bank.exemplars.is_empty() {
+    if has_memory_store {
+        out.push_str("\nMemory Persistence:\n");
+        out.push_str("- When you establish a durable project fact, architectural decision, verified root cause, user preference, or environment detail worth keeping across sessions, persist it immediately via `aimee_cli` with `memory store` (`args: [\"short_snake_key\", \"concise self-contained fact\"]`).\n");
+        out.push_str("- Skip ephemeral command output and do not duplicate facts already in Slot 2.\n");
+    }
+
+    let mut has_store_exemplar = false;
+    if !bank.exemplars.is_empty() || has_memory_store {
         out.push_str("\nExamples:\n");
         for ex in &bank.exemplars {
             let short_cmd = ex.cmd.strip_prefix("aimee ").unwrap_or(&ex.cmd);
+            if short_cmd == "memory store" {
+                has_store_exemplar = true;
+            }
             let args_json = serde_json::to_string(&ex.args).unwrap_or_else(|_| "[]".into());
             match dialect {
                 ModelToolDialect::QwenXml => out.push_str(&format!(
@@ -364,6 +382,20 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
                 ModelToolDialect::GenericJson => out.push_str(&format!(
                     "- {}: {{\"command\":\"{short_cmd}\",\"args\":{args_json}}}\n",
                     ex.intent
+                )),
+            }
+        }
+        if has_memory_store && !has_store_exemplar {
+            let args_json = r#"["build_target_note","Concise durable fact or decision"]"#;
+            match dialect {
+                ModelToolDialect::QwenXml => out.push_str(&format!(
+                    "- persist a durable project fact or decision: <tool_call><function=aimee_cli><parameter=command>memory store</parameter><parameter=args>{args_json}</parameter></function></tool_call>\n"
+                )),
+                ModelToolDialect::Gemma4 => out.push_str(&format!(
+                    "- persist a durable project fact or decision: <|tool_call>call:aimee_cli{{command:\"memory store\",args:{args_json}}}<tool_call|>\n"
+                )),
+                ModelToolDialect::GenericJson => out.push_str(&format!(
+                    "- persist a durable project fact or decision: {{\"command\":\"memory store\",\"args\":{args_json}}}\n"
                 )),
             }
         }
@@ -650,6 +682,7 @@ impl ReadResultCache {
 pub struct NativeToolsTelemetry {
     pub turns_total: AtomicU64,
     pub runtime_read_hops: AtomicU64,
+    pub memory_writes: AtomicU64,
     pub parallel_batches: AtomicU64,
     pub dedup_intercepts: AtomicU64,
     pub passthrough_returns: AtomicU64,
@@ -663,6 +696,7 @@ impl NativeToolsTelemetry {
         json!({
             "turns_total": self.turns_total.load(Ordering::Relaxed),
             "runtime_read_hops": self.runtime_read_hops.load(Ordering::Relaxed),
+            "memory_writes": self.memory_writes.load(Ordering::Relaxed),
             "parallel_batches": self.parallel_batches.load(Ordering::Relaxed),
             "dedup_intercepts": self.dedup_intercepts.load(Ordering::Relaxed),
             "passthrough_returns": self.passthrough_returns.load(Ordering::Relaxed),
@@ -671,6 +705,12 @@ impl NativeToolsTelemetry {
             "total_hop_latency_ms": self.total_hop_latency_ms.load(Ordering::Relaxed),
         })
     }
+}
+
+/// Returns `true` for commands that `aimee-native` executes in-runtime against
+/// the enrolled Aimee server (`runtime_read` commands plus `memory.store`).
+pub fn is_runtime_executable(spec: &NativeToolCommand) -> bool {
+    spec.execution == "runtime_read" || spec.method == "memory.store"
 }
 
 /// Attach triggered EBNF grammar metadata for Radiance / vLLM samplers
@@ -698,14 +738,20 @@ pub fn attach_triggered_grammar(model: &str, bank: &NativeToolsBank, body: &mut 
     );
 }
 
-/// Execute a batch of `runtime_read` calls concurrently (fan-out) with short-TTL caching.
-pub fn execute_runtime_read_batch(
+/// Execute a batch of in-runtime calls (`runtime_read` + `memory.store`) concurrently.
+/// `runtime_read` calls use the short-TTL cache; `memory.store` writes bypass cache
+/// and inherit request `project`/`workspace`/`cwd` when not explicitly supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_runtime_batch(
     http: &Client,
     connection: &Config,
     batch: &[(&ParsedCliCall, &NativeToolCommand)],
     max_result_tokens: u32,
     cache: Option<&ReadResultCache>,
     telemetry: Option<&NativeToolsTelemetry>,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    cwd: Option<&str>,
 ) -> Vec<Value> {
     if batch.len() > 1
         && let Some(t) = telemetry {
@@ -717,6 +763,22 @@ pub fn execute_runtime_read_batch(
             .iter()
             .map(|(call, spec)| {
                 s.spawn(move || {
+                    if spec.method == "memory.store" {
+                        if let Some(t) = telemetry {
+                            t.memory_writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return match execute_memory_store(
+                            http,
+                            connection,
+                            &call.args,
+                            project,
+                            workspace,
+                            cwd,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => json!({"error": format!("{e}")}),
+                        };
+                    }
                     if let Some(c) = cache
                         && let Some(hit) = c.get(&spec.method, &call.args) {
                             if let Some(t) = telemetry {
@@ -747,6 +809,28 @@ pub fn execute_runtime_read_batch(
             .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
     results
+}
+
+/// Execute a batch of `runtime_read` calls concurrently (fan-out) with short-TTL caching.
+pub fn execute_runtime_read_batch(
+    http: &Client,
+    connection: &Config,
+    batch: &[(&ParsedCliCall, &NativeToolCommand)],
+    max_result_tokens: u32,
+    cache: Option<&ReadResultCache>,
+    telemetry: Option<&NativeToolsTelemetry>,
+) -> Vec<Value> {
+    execute_runtime_batch(
+        http,
+        connection,
+        batch,
+        max_result_tokens,
+        cache,
+        telemetry,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Convert a non-streaming OpenAI `chat.completion` JSON object into valid
@@ -804,6 +888,150 @@ pub fn completion_to_sse_bytes(resp: &Value) -> Vec<u8> {
     out.push_str(&format!("data: {}\n\n", chunk2));
     out.push_str("data: [DONE]\n\n");
     out.into_bytes()
+}
+
+/// Build a validated `POST /v1/memory/store` JSON payload from CLI-style `args`
+/// (`["<key>", "<value...>"]`, with optional `--tier`, `--kind`, `--store`,
+/// `--project`, `--workspace`, `--scope`, `--key`, `--content` flags) and
+/// request-derived `project`/`workspace`/`cwd` defaults.
+pub fn build_memory_store_payload(
+    args: &[String],
+    default_project: Option<&str>,
+    default_workspace: Option<&str>,
+    default_cwd: Option<&str>,
+) -> Result<Value> {
+    let mut key: Option<String> = None;
+    let mut content: Option<String> = None;
+    let mut tier: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut store: Option<String> = None;
+    let mut project: Option<String> = default_project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut workspace: Option<String> = default_workspace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut scope: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let take_val = |flag: &str, idx: &mut usize| -> Option<String> {
+            if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+                return Some(rest.to_string());
+            }
+            if arg == flag && *idx + 1 < args.len() {
+                *idx += 1;
+                return Some(args[*idx].clone());
+            }
+            None
+        };
+        if let Some(v) = take_val("--key", &mut i) {
+            key = Some(v);
+        } else if let Some(v) = take_val("--content", &mut i) {
+            content = Some(v);
+        } else if let Some(v) = take_val("--tier", &mut i) {
+            tier = Some(v);
+        } else if let Some(v) = take_val("--kind", &mut i) {
+            kind = Some(v);
+        } else if let Some(v) = take_val("--store", &mut i) {
+            store = Some(v);
+        } else if let Some(v) = take_val("--project", &mut i) {
+            project = Some(v);
+        } else if let Some(v) = take_val("--workspace", &mut i) {
+            workspace = Some(v);
+        } else if let Some(v) = take_val("--scope", &mut i) {
+            scope = Some(v);
+        } else {
+            positionals.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    let mut pos_iter = positionals.into_iter();
+    if key.is_none() {
+        key = pos_iter.next();
+    }
+    if content.is_none() {
+        let rest: Vec<String> = pos_iter.collect();
+        if !rest.is_empty() {
+            content = Some(rest.join(" "));
+        }
+    }
+
+    let key = key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("memory store requires a non-empty key"))?
+        .to_string();
+    let content = content
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("memory store requires non-empty content"))?
+        .to_string();
+
+    let mut payload = json!({
+        "key": key,
+        "content": content,
+        "tier": tier.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("L2"),
+        "kind": kind.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("fact"),
+        "store": store.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("user"),
+    });
+    if let Some(p) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["project"] = Value::String(p.to_string());
+    }
+    if let Some(w) = workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["workspace"] = Value::String(w.to_string());
+    }
+    if let Some(sc) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["scope"] = Value::String(sc.to_string());
+    }
+    if let Some(c) = default_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["cwd"] = Value::String(c.to_string());
+    }
+    Ok(payload)
+}
+
+/// Execute `memory store` in-runtime against the enrolled Aimee server via
+/// `POST /v1/memory/store`. Aimee re-authorizes every call independently.
+pub fn execute_memory_store(
+    http: &Client,
+    connection: &Config,
+    args: &[String],
+    project: Option<&str>,
+    workspace: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<Value> {
+    let payload = build_memory_store_payload(args, project, workspace, cwd)?;
+    let (client, token) = if connection.thinclient_home.is_some() {
+        let current = crate::thin_client::open(connection)?;
+        (current.http, current.token)
+    } else {
+        let tok = fs::read_to_string(&connection.token_file)?;
+        (http.clone(), tok)
+    };
+
+    let url = format!(
+        "{}/v1/memory/store",
+        connection.endpoint.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&payload)?)
+        .send()
+        .with_context(|| format!("failed to invoke {url}"))?;
+    let mut bytes = Vec::new();
+    resp.take((1 << 20) + 1).read_to_end(&mut bytes)?;
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"error": String::from_utf8_lossy(&bytes).to_string()}));
+    Ok(parsed)
 }
 
 /// Execute a server-declared `runtime_read` CLI command against the enrolled
@@ -1003,8 +1231,62 @@ mod tests {
         let tel = NativeToolsTelemetry::default();
         tel.turns_total.fetch_add(2, Ordering::Relaxed);
         tel.parallel_batches.fetch_add(1, Ordering::Relaxed);
+        tel.memory_writes.fetch_add(1, Ordering::Relaxed);
         let snap = tel.snapshot();
         assert_eq!(snap["turns_total"], 2);
         assert_eq!(snap["parallel_batches"], 1);
+        assert_eq!(snap["memory_writes"], 1);
+    }
+
+    #[test]
+    fn memory_store_runtime_execution_and_guidance() {
+        let mut bank = sample_bank();
+        bank.commands.push(NativeToolCommand {
+            cmd: "aimee memory store".into(),
+            group: "memory".into(),
+            verb: "store".into(),
+            method: "memory.store".into(),
+            usage: Some("<key> <value>".into()),
+            summary: "Store a memory".into(),
+            tier: "agent".into(),
+            execution: "passthrough".into(),
+        });
+
+        let store_cmd = bank.lookup("memory store").unwrap();
+        assert!(is_runtime_executable(store_cmd));
+        let git_cmd = bank.lookup("git").unwrap();
+        assert!(!is_runtime_executable(git_cmd));
+
+        let qwen_text = render_tool_bank_for_model("qwen4-unbound-iq6r", &bank);
+        assert!(qwen_text.contains("- memory store <key> <value> [W] — Store a memory"));
+        assert!(qwen_text.contains("Memory Persistence:"));
+        assert!(qwen_text.contains("<parameter=command>memory store</parameter>"));
+
+        let payload = build_memory_store_payload(
+            &[
+                "earthbound_tiles".into(),
+                "Retail".into(),
+                "tiles".into(),
+                "are".into(),
+                "8x8".into(),
+                "--kind".into(),
+                "decision".into(),
+            ],
+            Some("earthbound"),
+            Some("dev"),
+            Some("/home/virant/dev/earthbound"),
+        )
+        .unwrap();
+        assert_eq!(payload["key"], "earthbound_tiles");
+        assert_eq!(payload["content"], "Retail tiles are 8x8");
+        assert_eq!(payload["tier"], "L2");
+        assert_eq!(payload["kind"], "decision");
+        assert_eq!(payload["store"], "user");
+        assert_eq!(payload["project"], "earthbound");
+        assert_eq!(payload["workspace"], "dev");
+        assert_eq!(payload["cwd"], "/home/virant/dev/earthbound");
+
+        // Missing content fails closed.
+        assert!(build_memory_store_payload(&["only_key".into()], None, None, None).is_err());
     }
 }
