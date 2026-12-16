@@ -100,9 +100,15 @@ fn is_lowercase_uuid(s: &str) -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Primitive {
     pub schema: u32,
-    /// Optional prioritized persona + role instructions (first up to 4k tokens).
+    /// Optional prioritized persona + role instructions (Slot 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Optional per-model rendered Native CLI Tool Bank (Slot 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_bank: Option<String>,
+    /// Authoritative digest of Slot 1 (`sha256:...`) for bank cache identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_bank_digest: Option<String>,
     pub records: Vec<SourceRecord>,
 }
 

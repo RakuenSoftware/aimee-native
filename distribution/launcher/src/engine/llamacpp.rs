@@ -359,6 +359,8 @@ mod tests {
         Primitive {
             schema: 1,
             instructions: None,
+            tool_bank: None,
+            tool_bank_digest: None,
             records: vec![SourceRecord {
                 id: 7,
                 content: "Project codename is ORION-7742.".into(),

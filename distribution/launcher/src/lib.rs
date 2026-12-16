@@ -13,6 +13,7 @@ pub mod engine;
 pub use engine::llamacpp;
 pub use engine::radiance;
 pub mod model_broker;
+pub mod native_tools;
 pub mod primitive;
 pub mod runtime;
 pub mod thin_client;

@@ -39,6 +39,11 @@ pub const MAX_MEMORY_TOKENS: u32 = 8192;
 pub struct MemoryPolicy {
     pub store: String,
     pub limit_tokens: u32,
+    /// Enable Slot 1 Native CLI Tool Bank (`POST /v1/native/tools`) + hybrid loop.
+    pub native_tools: bool,
+    /// Configurable combined `aimee-native` ceiling across all native slots
+    /// (default 16,384; separate from the LLM's own conversation context window).
+    pub native_budget_tokens: u32,
 }
 
 impl MemoryPolicy {
@@ -46,9 +51,22 @@ impl MemoryPolicy {
         let policy = Self {
             store: store.into(),
             limit_tokens,
+            native_tools: false,
+            native_budget_tokens: crate::native_tools::DEFAULT_NATIVE_BUDGET_TOKENS,
         };
         policy.validate()?;
         Ok(policy)
+    }
+
+    pub fn with_native_tools(mut self, enabled: bool, native_budget_tokens: u32) -> Result<Self> {
+        self.native_tools = enabled;
+        self.native_budget_tokens = if native_budget_tokens == 0 {
+            crate::native_tools::DEFAULT_NATIVE_BUDGET_TOKENS
+        } else {
+            native_budget_tokens
+        };
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -57,6 +75,10 @@ impl MemoryPolicy {
             "limit_tokens must be between {} and {}",
             MIN_MEMORY_TOKENS,
             MAX_MEMORY_TOKENS
+        );
+        ensure!(
+            self.native_budget_tokens >= 512,
+            "native_budget_tokens must be >= 512"
         );
         validate_store(&self.store)?;
         Ok(())
@@ -85,6 +107,12 @@ pub struct RadianceArgs {
     /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
     #[arg(long, default_value = "all")]
     pub store: String,
+    /// Enable Slot 1 Native CLI Tool Bank (/v1/native/tools) + hybrid runtime_read loop.
+    #[arg(long, default_value_t = false)]
+    pub native_tools: bool,
+    /// Combined aimee-native token ceiling across all native slots (default 16384).
+    #[arg(long, default_value_t = 16384)]
+    pub native_budget_tokens: u32,
 }
 
 /// Shared CLI arguments for launching the llama.cpp (`llama-server`) engine bridge.
@@ -313,6 +341,8 @@ pub fn fetch_effective_memory(
         Primitive {
             schema: 1,
             instructions: None,
+            tool_bank: None,
+            tool_bank_digest: None,
             records: Vec::new(),
         }
     };
@@ -391,6 +421,25 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
         hasher.update(instr.as_bytes());
         hasher.update(b"\n");
     }
+    if let Some(tdig) = primitive
+        .tool_bank_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(b"tools:");
+        hasher.update(tdig.as_bytes());
+        hasher.update(b"\n");
+    } else if let Some(tb) = primitive
+        .tool_bank
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(b"tools_text:");
+        hasher.update(tb.as_bytes());
+        hasher.update(b"\n");
+    }
     hasher.update(rev_joined.as_bytes());
     let digest = hex::encode(hasher.finalize());
     (
@@ -399,8 +448,9 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
     )
 }
 
-/// Render prioritized persona/role instructions followed by bulleted Aimee
-/// memory records into canonical text for native-bank prefill.
+/// Render ordered 3-slot native prefix: Slot 0 (persona/role instructions),
+/// Slot 1 (per-model Native CLI Tool Bank), and Slot 2 (bulleted Aimee memory
+/// records) into canonical text for native-bank prefill.
 pub fn format_memory_text(primitive: &Primitive) -> String {
     let mut out = String::new();
     if let Some(instr) = primitive
@@ -410,6 +460,17 @@ pub fn format_memory_text(primitive: &Primitive) -> String {
         .filter(|s| !s.is_empty())
     {
         out.push_str(instr);
+    }
+    if let Some(tb) = primitive
+        .tool_bank
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(tb);
     }
     for rec in &primitive.records {
         if !out.is_empty() {
