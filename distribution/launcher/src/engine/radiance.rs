@@ -8,9 +8,9 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs, compute_static_bank_identity,
-    extract_task_hint as shared_extract_task_hint, format_dynamic_memory_text,
-    format_memory_text as shared_format_memory_text, format_static_bank_text,
+    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs,
+    extract_task_hint as shared_extract_task_hint,
+    format_memory_text as shared_format_memory_text,
 };
 pub use super::{SUPPORTED_MODELS, compute_bank_identity};
 use crate::Config;
@@ -141,7 +141,11 @@ pub fn sync_bank_with_radiance(
         .instructions
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    if primitive.records.is_empty() && !has_instructions {
+    let has_tool_bank = primitive
+        .tool_bank
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if primitive.records.is_empty() && !has_instructions && !has_tool_bank {
         return Ok(None);
     }
 
@@ -169,54 +173,18 @@ pub fn sync_bank_with_radiance(
         state.lock().unwrap().remove(model, &bank_id);
     }
 
-    // Two-bank prefix split when Slot 1 (Native CLI Tool Bank) is active:
-    // prepare/reuse static_bank_id (Slot 0 Persona + Slot 1 Tools, with QSA
-    // pinning hint for Qwen4) and branch Slot 2 (Memory + Prefetch) from it.
-    let mut parent_bank_id: Option<String> = None;
-    if primitive.tool_bank.is_some()
-        && let Some((static_id, static_rev)) = compute_static_bank_identity(model, primitive) {
-            let static_warm = state.lock().unwrap().contains(model, &static_id);
-            if !static_warm {
-                let static_text = format_static_bank_text(primitive);
-                let pin_qsa = model.to_ascii_lowercase().contains("qwen4");
-                if let Ok(sresp) = http
-                    .post(format!("{base}/v1/native/banks"))
-                    .json(&json!({
-                        "model": model,
-                        "id": static_id,
-                        "revision": static_rev,
-                        "text": static_text,
-                        "pin_qsa": pin_qsa,
-                    }))
-                    .send()
-                    && sresp.status().is_success() {
-                        let _ = state.lock().unwrap().record_and_evict(model, static_id.clone());
-                        parent_bank_id = Some(static_id);
-                    }
-            } else {
-                state.lock().unwrap().touch(model, &static_id);
-                parent_bank_id = Some(static_id);
-            }
-        }
-
-    let text = if parent_bank_id.is_some() {
-        let dyn_text = format_dynamic_memory_text(primitive);
-        if dyn_text.is_empty() {
-            return Ok(parent_bank_id);
-        }
-        dyn_text
-    } else {
-        format_memory_text(primitive)
-    };
-    let mut bank_payload = json!({
+    // Prepare a single combined native bank (Slot 0 Persona + Slot 1 Native CLI
+    // Tool Bank + Slot 2 Memory/Prefetch) so Radiance serves all three slots in
+    // one KV bank without depending on unimplemented parent_bank_id chaining.
+    let text = format_memory_text(primitive);
+    let pin_qsa = model.to_ascii_lowercase().contains("qwen4");
+    let bank_payload = json!({
         "model": model,
         "id": bank_id,
         "revision": revision,
         "text": text,
+        "pin_qsa": pin_qsa,
     });
-    if let Some(ref pid) = parent_bank_id {
-        bank_payload["parent_bank_id"] = Value::String(pid.clone());
-    }
     let resp = http
         .post(format!("{base}/v1/native/banks"))
         .json(&bank_payload)
@@ -286,7 +254,8 @@ impl BridgeBackend for RadianceBridgeBackend {
 
 /// Serve an OpenAI-compatible HTTP bridge in front of Radiance backed by Aimee native memory.
 pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<()> {
-    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?;
+    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
@@ -623,5 +592,17 @@ mod tests {
         p2.tool_bank_digest = Some(format!("sha256:{}", "2".repeat(64)));
         let (id2, _) = compute_bank_identity("qwen4-35b-a3b", &p2);
         assert_ne!(id1, id2);
+
+        // Radiance sync must deliver all three slots in a single combined bank.
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(4));
+        let synced_id = sync_bank_with_radiance(&http, &url, &state, "qwen4-35b-a3b", &p1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced_id, id1);
+        let st = mock.lock().unwrap();
+        assert_eq!(st.prepares.len(), 1);
+        assert_eq!(st.banks, vec![id1]);
     }
 }
