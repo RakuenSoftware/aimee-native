@@ -3,8 +3,9 @@
 //! (Radiance, `llama.cpp`, SGLang, MLX, Strata, and Basalt).
 //!
 //! Centralizes HTTP routing, `X-Aimee-Persona`/`X-Aimee-Role` header parsing,
-//! Aimee authority verification (fail-closed `HTTP 503`), upstream forwarding,
-//! and SSE streaming so individual engines only implement their bank-sync hook.
+//! Aimee memory authority lookup (degrading gracefully without memory injection
+//! when the authority is unreachable), upstream forwarding, and SSE streaming
+//! so individual engines only implement their bank-sync hook.
 
 use super::{MemoryContext, MemoryPolicy, extract_task_hint, fetch_effective_memory};
 use crate::Config;
@@ -226,14 +227,13 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             persona: req_persona.as_deref(),
             role: req_role.as_deref(),
         };
-        let mut primitive = match fetch_effective_memory(http, conn, policy, &ctx, None) {
-            Ok(p) => p,
+        let mut primitive: Option<Primitive> = match fetch_effective_memory(http, conn, policy, &ctx, None) {
+            Ok(p) => Some(p),
             Err(e) => {
-                req.respond(json_error(
-                    503,
-                    &format!("Aimee memory authority unavailable: {e}"),
-                ))?;
-                return Ok(());
+                eprintln!(
+                    "aimee-native: memory authority unavailable; continuing without memory injection ({e})"
+                );
+                None
             }
         };
 
@@ -246,9 +246,11 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             match fetch_native_tools(http, conn, &tools_req) {
                 Ok(bank) => {
                     // Resolve up to 2 speculative prefetch hints into Slot 2 (bounded + cached).
-                    if !primitive.prefetch_hints.is_empty() {
+                    if let Some(ref mut p) = primitive
+                        && !p.prefetch_hints.is_empty()
+                    {
                         let mut pf_calls: Vec<ParsedCliCall> = Vec::new();
-                        for (i, h) in primitive.prefetch_hints.iter().take(2).enumerate() {
+                        for (i, h) in p.prefetch_hints.iter().take(2).enumerate() {
                             let cmd = if h.kind == "path" {
                                 "index structure"
                             } else {
@@ -291,28 +293,31 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                                 }
                             }
                             if !lines.is_empty() {
-                                primitive.prefetch_context = Some(lines.join("\n"));
+                                p.prefetch_context = Some(lines.join("\n"));
                             }
                         }
                     }
 
                     let rendered = render_tool_bank_for_model(&model, &bank);
                     let slot0_tok = primitive
-                        .instructions
-                        .as_deref()
+                        .as_ref()
+                        .and_then(|p| p.instructions.as_deref())
                         .map(estimate_tokens)
                         .unwrap_or(0);
                     let slot1_tok = estimate_tokens(&rendered);
                     let slot2_tok: u32 = primitive
-                        .records
-                        .iter()
-                        .map(|r| estimate_tokens(&r.content))
-                        .sum::<u32>()
-                        + primitive
-                            .prefetch_context
-                            .as_deref()
-                            .map(estimate_tokens)
-                            .unwrap_or(0);
+                        .as_ref()
+                        .map(|p| {
+                            p.records
+                                .iter()
+                                .map(|r| estimate_tokens(&r.content))
+                                .sum::<u32>()
+                                + p.prefetch_context
+                                    .as_deref()
+                                    .map(estimate_tokens)
+                                    .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
                     if let Err(e) = check_combined_native_budget(
                         req_native_budget,
                         slot0_tok,
@@ -322,8 +327,10 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                         req.respond(json_error(400, &format!("{e}")))?;
                         return Ok(());
                     }
-                    primitive.tool_bank = Some(rendered);
-                    primitive.tool_bank_digest = Some(bank.digest.clone());
+                    if let Some(ref mut p) = primitive {
+                        p.tool_bank = Some(rendered);
+                        p.tool_bank_digest = Some(bank.digest.clone());
+                    }
                     attach_triggered_grammar(&model, &bank, &mut body);
                     active_tools_bank = Some(bank);
                 }
@@ -337,7 +344,9 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             }
         }
 
-        if let Err(e) = backend.prepare_and_attach(http, &model, &primitive, &mut body) {
+        if let Some(ref primitive) = primitive
+            && let Err(e) = backend.prepare_and_attach(http, &model, primitive, &mut body)
+        {
             req.respond(json_error(
                 502,
                 &format!("{} native-bank prepare failed: {e}", backend.display_name()),
@@ -577,6 +586,7 @@ mod tests {
 
     struct TestBackend {
         upstream: String,
+        attached: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl BridgeBackend for TestBackend {
@@ -599,16 +609,17 @@ mod tests {
             _primitive: &Primitive,
             _body: &mut Value,
         ) -> Result<()> {
+            self.attached.store(true, Ordering::SeqCst);
             Ok(())
         }
     }
 
     #[test]
-    fn shared_http_bridge_proxies_get_routes_validates_inputs_and_fails_closed() {
+    fn shared_http_bridge_proxies_get_routes_validates_inputs_and_degrades_without_memory() {
         let upstream = Server::http("127.0.0.1:0").unwrap();
         let upstream_url = format!("http://{}", upstream.server_addr().to_ip().unwrap());
         std::thread::spawn(move || {
-            for req in upstream.incoming_requests().take(2) {
+            for req in upstream.incoming_requests().take(3) {
                 let _ = req.respond(Response::from_string(r#"{"ok":true}"#));
             }
         });
@@ -627,7 +638,11 @@ mod tests {
             thinclient_home: None,
         };
         let policy = MemoryPolicy::new("all", 1024).unwrap();
-        let backend = TestBackend { upstream: upstream_url };
+        let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = TestBackend {
+            upstream: upstream_url,
+            attached: attached.clone(),
+        };
 
         std::thread::spawn(move || {
             for req in bridge.incoming_requests().take(6) {
@@ -659,17 +674,18 @@ mod tests {
                 .as_u16(),
             400
         );
-        assert_eq!(
-            client
-                .post(format!("{bridge_url}/v1/chat/completions"))
-                .header("X-Aimee-Persona", "engineer")
-                .header("X-Aimee-Role", "reviewer")
-                .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
-                .send()
-                .unwrap()
-                .status()
-                .as_u16(),
-            503
+        let resp = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .header("X-Aimee-Persona", "engineer")
+            .header("X-Aimee-Role", "reviewer")
+            .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().unwrap(), r#"{"ok":true}"#);
+        assert!(
+            !attached.load(Ordering::SeqCst),
+            "memory bank must not be attached when memory authority is unavailable"
         );
     }
 }
