@@ -54,6 +54,25 @@ pub trait BridgeBackend: Send + Sync + 'static {
     ) -> Result<()>;
 }
 
+/// Returns true for short, non-thinking, no-tool utility/classifier calls
+/// (such as Claude Code's auto-mode classifier) that must not have persona,
+/// memory, or tool banks injected into their prompt.
+fn is_short_utility_request(body: &Value) -> bool {
+    let max_tokens = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64);
+    let has_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let no_thinking = body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    !has_tools && no_thinking && matches!(max_tokens, Some(1..=512))
+}
+
 pub fn json_error(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&json!({"error": {"message": msg, "type": "aimee_native_error"}}))
         .unwrap_or_default();
@@ -221,24 +240,29 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             return Ok(());
         }
 
+        let skip_injection = is_short_utility_request(&body);
         let task_hint = extract_task_hint(&body);
         let ctx = MemoryContext {
             query: task_hint.as_deref(),
             persona: req_persona.as_deref(),
             role: req_role.as_deref(),
         };
-        let mut primitive: Option<Primitive> = match fetch_effective_memory(http, conn, policy, &ctx, None) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!(
-                    "aimee-native: memory authority unavailable; continuing without memory injection ({e})"
-                );
-                None
+        let mut primitive: Option<Primitive> = if skip_injection {
+            None
+        } else {
+            match fetch_effective_memory(http, conn, policy, &ctx, None) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!(
+                        "aimee-native: memory authority unavailable; continuing without memory injection ({e})"
+                    );
+                    None
+                }
             }
         };
 
         let mut active_tools_bank: Option<NativeToolsBank> = None;
-        if req_native_tools {
+        if req_native_tools && !skip_injection {
             let tools_req = ToolsFetchRequest {
                 native_budget_tokens: req_native_budget,
                 ..ToolsFetchRequest::default()
@@ -694,5 +718,33 @@ mod tests {
             .unwrap();
         assert_eq!(resp_tools.status().as_u16(), 200);
         assert_eq!(resp_tools.text().unwrap(), r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn short_utility_request_detection_matches_classifiers_only() {
+        assert!(is_short_utility_request(&json!({
+            "model": "qwen4-unbound-iq6r",
+            "max_tokens": 64,
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "classify"}]
+        })));
+        assert!(!is_short_utility_request(&json!({
+            "model": "qwen4-unbound-iq6r",
+            "max_tokens": 2048,
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "normal"}]
+        })));
+        assert!(!is_short_utility_request(&json!({
+            "model": "qwen4-unbound-iq6r",
+            "max_tokens": 64,
+            "reasoning_effort": "none",
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "messages": [{"role": "user", "content": "with tools"}]
+        })));
+        assert!(!is_short_utility_request(&json!({
+            "model": "qwen4-unbound-iq6r",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "reasoning unset"}]
+        })));
     }
 }
