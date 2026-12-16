@@ -26,6 +26,8 @@ pub struct RadianceServeOptions {
     pub default_model: Option<String>,
     pub limit_tokens: u32,
     pub store: String,
+    pub native_tools: bool,
+    pub native_budget_tokens: u32,
 }
 
 /// Radiance backend implementing the shared [`InferenceEngine`] interface.
@@ -47,12 +49,15 @@ impl RadianceEngine {
                 default_model: args.model.or(fallback_model),
                 limit_tokens: args.limit_tokens,
                 store: args.store,
+                native_tools: args.native_tools,
+                native_budget_tokens: args.native_budget_tokens,
             },
         }
     }
 
     fn policy(&self) -> Result<MemoryPolicy> {
-        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)
+        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
     }
 }
 
@@ -262,6 +267,8 @@ mod tests {
         Primitive {
             schema: 1,
             instructions: None,
+            tool_bank: None,
+            tool_bank_digest: None,
             records: vec![SourceRecord {
                 id: 7,
                 content: "Project codename is ORION-7742.".into(),
@@ -447,6 +454,8 @@ mod tests {
         let empty = Primitive {
             schema: 1,
             instructions: None,
+            tool_bank: None,
+            tool_bank_digest: None,
             records: Vec::new(),
         };
 
@@ -486,6 +495,8 @@ mod tests {
         let instr_only = Primitive {
             schema: 1,
             instructions: Some("## Persona\nEngineer".into()),
+            tool_bank: None,
+            tool_bank_digest: None,
             records: Vec::new(),
         };
         let id = sync_bank_with_radiance(&http, &url, &state, "qwen4", &instr_only)
@@ -527,6 +538,8 @@ mod tests {
             default_model: Some("gemma4-12b".into()),
             limit_tokens: 4096,
             store: "all".into(),
+            native_tools: true,
+            native_budget_tokens: 16384,
         });
         assert_eq!(valid.name(), "radiance");
         assert!(valid.validate().is_ok());
@@ -537,7 +550,29 @@ mod tests {
             default_model: None,
             limit_tokens: 4096,
             store: "all".into(),
+            native_tools: false,
+            native_budget_tokens: 16384,
         });
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn three_slot_native_cli_bank_ordering_and_identity() {
+        let mut p1 = sample_primitive("1");
+        p1.instructions = Some("## Persona\nSystems engineer".into());
+        p1.tool_bank = Some("# Aimee Native CLI Tool\n- index span <file> [R]".into());
+        p1.tool_bank_digest = Some(format!("sha256:{}", "1".repeat(64)));
+
+        let text = format_memory_text(&p1);
+        let pos_persona = text.find("## Persona").unwrap();
+        let pos_tools = text.find("# Aimee Native CLI Tool").unwrap();
+        let pos_mem = text.find("ORION-7742").unwrap();
+        assert!(pos_persona < pos_tools && pos_tools < pos_mem);
+
+        let (id1, _) = compute_bank_identity("qwen4-35b-a3b", &p1);
+        let mut p2 = p1.clone();
+        p2.tool_bank_digest = Some(format!("sha256:{}", "2".repeat(64)));
+        let (id2, _) = compute_bank_identity("qwen4-35b-a3b", &p2);
+        assert_ne!(id1, id2);
     }
 }

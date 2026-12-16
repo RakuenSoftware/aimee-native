@@ -8,6 +8,12 @@
 
 use super::{MemoryContext, MemoryPolicy, extract_task_hint, fetch_effective_memory};
 use crate::Config;
+use crate::native_tools::{
+    HybridLoopGuard, ModelToolDialect, NativeToolsBank, ToolsFetchRequest,
+    check_combined_native_budget, detect_dialect, estimate_tokens, execute_runtime_read,
+    extract_cli_calls_from_completion, fetch_native_tools, render_tool_bank_for_model,
+    strip_completed_think,
+};
 use crate::primitive::Primitive;
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
@@ -129,6 +135,8 @@ pub fn handle_bridge_request<B: BridgeBackend>(
     if *req.method() == Method::Post && matches!(path.as_str(), "/v1/chat/completions" | "/chat/completions") {
         let mut req_persona: Option<String> = None;
         let mut req_role: Option<String> = None;
+        let mut req_native_tools = policy.native_tools;
+        let mut req_native_budget = policy.native_budget_tokens;
         for h in req.headers() {
             if h.field.equiv("X-Aimee-Persona") {
                 let v = h.value.as_str().trim();
@@ -139,6 +147,15 @@ pub fn handle_bridge_request<B: BridgeBackend>(
                 let v = h.value.as_str().trim();
                 if !v.is_empty() {
                     req_role = Some(v.to_string());
+                }
+            } else if h.field.equiv("X-Aimee-Native-Tools") {
+                let v = h.value.as_str().trim();
+                req_native_tools = matches!(v, "1" | "true" | "yes" | "on");
+            } else if h.field.equiv("X-Aimee-Native-Budget") {
+                if let Ok(n) = h.value.as_str().trim().parse::<u32>() {
+                    if n >= 512 {
+                        req_native_budget = n;
+                    }
                 }
             }
         }
@@ -171,7 +188,7 @@ pub fn handle_bridge_request<B: BridgeBackend>(
             persona: req_persona.as_deref(),
             role: req_role.as_deref(),
         };
-        let primitive = match fetch_effective_memory(http, conn, policy, &ctx, None) {
+        let mut primitive = match fetch_effective_memory(http, conn, policy, &ctx, None) {
             Ok(p) => p,
             Err(e) => {
                 req.respond(json_error(
@@ -182,12 +199,70 @@ pub fn handle_bridge_request<B: BridgeBackend>(
             }
         };
 
+        let mut active_tools_bank: Option<NativeToolsBank> = None;
+        if req_native_tools {
+            let tools_req = ToolsFetchRequest {
+                native_budget_tokens: req_native_budget,
+                ..ToolsFetchRequest::default()
+            };
+            match fetch_native_tools(http, conn, &tools_req) {
+                Ok(bank) => {
+                    let rendered = render_tool_bank_for_model(&model, &bank);
+                    let slot0_tok = primitive
+                        .instructions
+                        .as_deref()
+                        .map(estimate_tokens)
+                        .unwrap_or(0);
+                    let slot1_tok = estimate_tokens(&rendered);
+                    let slot2_tok: u32 = primitive
+                        .records
+                        .iter()
+                        .map(|r| estimate_tokens(&r.content))
+                        .sum();
+                    if let Err(e) = check_combined_native_budget(
+                        req_native_budget,
+                        slot0_tok,
+                        slot1_tok,
+                        slot2_tok,
+                    ) {
+                        req.respond(json_error(400, &format!("{e}")))?;
+                        return Ok(());
+                    }
+                    primitive.tool_bank = Some(rendered);
+                    primitive.tool_bank_digest = Some(bank.digest.clone());
+                    active_tools_bank = Some(bank);
+                }
+                Err(e) => {
+                    req.respond(json_error(
+                        503,
+                        &format!("Aimee native tools authority unavailable: {e}"),
+                    ))?;
+                    return Ok(());
+                }
+            }
+        }
+
         if let Err(e) = backend.prepare_and_attach(http, &model, &primitive, &mut body) {
             req.respond(json_error(
                 502,
                 &format!("{} native-bank prepare failed: {e}", backend.display_name()),
             ))?;
             return Ok(());
+        }
+
+        let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(ref bank) = active_tools_bank {
+            if !is_stream {
+                return run_hybrid_cli_loop(
+                    req,
+                    http,
+                    conn,
+                    &format!("{base}{path}"),
+                    &model,
+                    bank,
+                    body,
+                );
+            }
         }
 
         let upstream = http
@@ -214,6 +289,141 @@ pub fn handle_bridge_request<B: BridgeBackend>(
         &format!("unsupported route: {} {}", method, path),
     ))?;
     Ok(())
+}
+
+/// Bounded hybrid CLI loop: executes server-declared `runtime_read` calls via
+/// enrolled `POST /v1/commands/<method>` (`for_model: true`), prunes completed
+/// `<think>` blocks, enforces dedup + `max_hops`, and returns immediately on
+/// any `passthrough` call (e.g. `git`, `memory store`, `delegate`).
+fn run_hybrid_cli_loop(
+    req: tiny_http::Request,
+    http: &Client,
+    conn: &Config,
+    upstream_url: &str,
+    model: &str,
+    bank: &NativeToolsBank,
+    mut body: Value,
+) -> Result<()> {
+    let mut guard = HybridLoopGuard::from_policy(&bank.loop_policy);
+    let dialect = detect_dialect(model);
+
+    loop {
+        let upstream = http
+            .post(upstream_url)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()?;
+        let status = upstream.status().as_u16();
+        let bytes = upstream.bytes()?.to_vec();
+
+        if status != 200 {
+            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            req.respond(
+                Response::from_data(bytes)
+                    .with_status_code(StatusCode(status))
+                    .with_header(header),
+            )?;
+            return Ok(());
+        }
+
+        let resp_json: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                let header =
+                    Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                req.respond(
+                    Response::from_data(bytes)
+                        .with_status_code(StatusCode(status))
+                        .with_header(header),
+                )?;
+                return Ok(());
+            }
+        };
+
+        let calls = extract_cli_calls_from_completion(&resp_json);
+        if calls.is_empty() {
+            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            req.respond(
+                Response::from_data(bytes)
+                    .with_status_code(StatusCode(status))
+                    .with_header(header),
+            )?;
+            return Ok(());
+        }
+
+        // If any call is unknown or passthrough (e.g. git, memory store, delegate),
+        // return immediately to Aimee / the caller without executing in-runtime.
+        let mut specs = Vec::with_capacity(calls.len());
+        let mut all_runtime_read = true;
+        for call in &calls {
+            match bank.lookup(&call.command) {
+                Some(spec) if spec.execution == "runtime_read" => specs.push(spec),
+                _ => {
+                    all_runtime_read = false;
+                    break;
+                }
+            }
+        }
+        if !all_runtime_read {
+            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            req.respond(
+                Response::from_data(bytes)
+                    .with_status_code(StatusCode(status))
+                    .with_header(header),
+            )?;
+            return Ok(());
+        }
+
+        let assistant_raw = resp_json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let assistant_clean = if bank.loop_policy.prune_completed_think {
+            strip_completed_think(assistant_raw)
+        } else {
+            assistant_raw.to_string()
+        };
+
+        let mut observations = Vec::new();
+        for (call, spec) in calls.iter().zip(specs.iter()) {
+            let obs = match guard.check_and_record(call) {
+                Ok(()) => match execute_runtime_read(
+                    http,
+                    conn,
+                    spec,
+                    &call.args,
+                    bank.loop_policy.max_result_tokens,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": format!("{e}")}),
+                },
+                Err(redirect) => json!({"redirect": redirect}),
+            };
+            let obs_str = serde_json::to_string(&obs).unwrap_or_else(|_| "{}".into());
+            let wrapped = match dialect {
+                ModelToolDialect::Gemma4 => format!("<|tool_response>{obs_str}<tool_response|>"),
+                _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
+            };
+            observations.push(wrapped);
+        }
+
+        if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+            messages.push(json!({"role": "assistant", "content": assistant_clean}));
+            messages.push(json!({"role": "user", "content": observations.join("\n")}));
+        } else {
+            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            req.respond(
+                Response::from_data(bytes)
+                    .with_status_code(StatusCode(status))
+                    .with_header(header),
+            )?;
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
