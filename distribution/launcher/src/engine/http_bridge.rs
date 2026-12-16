@@ -354,6 +354,16 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                     if let Some(ref mut p) = primitive {
                         p.tool_bank = Some(rendered);
                         p.tool_bank_digest = Some(bank.digest.clone());
+                    } else {
+                        primitive = Some(Primitive {
+                            schema: 1,
+                            instructions: None,
+                            tool_bank: Some(rendered),
+                            tool_bank_digest: Some(bank.digest.clone()),
+                            prefetch_hints: Vec::new(),
+                            prefetch_context: None,
+                            records: Vec::new(),
+                        });
                     }
                     attach_triggered_grammar(&model, &bank, &mut body);
                     active_tools_bank = Some(bank);
