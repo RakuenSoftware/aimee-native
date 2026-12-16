@@ -98,11 +98,29 @@ fn is_lowercase_uuid(s: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrefetchHint {
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Primitive {
     pub schema: u32,
-    /// Optional prioritized persona + role instructions (first up to 4k tokens).
+    /// Optional prioritized persona + role instructions (Slot 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Optional per-model rendered Native CLI Tool Bank (Slot 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_bank: Option<String>,
+    /// Authoritative digest of Slot 1 (`sha256:...`) for bank cache identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_bank_digest: Option<String>,
+    /// Optional deterministic path/symbol prefetch hints from `/v1/native/primitive`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefetch_hints: Vec<PrefetchHint>,
+    /// Resolved bounded local-index prefetch text appended to Slot 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch_context: Option<String>,
     pub records: Vec<SourceRecord>,
 }
 
