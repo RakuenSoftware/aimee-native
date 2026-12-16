@@ -975,18 +975,48 @@ pub fn build_memory_store_payload(
         .ok_or_else(|| anyhow::anyhow!("memory store requires non-empty content"))?
         .to_string();
 
+    let effective_store = store
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user");
+    let effective_project = project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Personal (`store: "user"`) memory rejects top-level `project`/`workspace`
+    // ("unsupported personal runtime project"); scope personal memories with a
+    // leading `[<project>] ` tag so `/v1/native/primitive` project filtering
+    // matches them cleanly without cross-project leakage.
+    let final_content = if effective_store == "user" {
+        if let Some(p) = effective_project {
+            if content.starts_with('[') {
+                content
+            } else {
+                format!("[{p}] {content}")
+            }
+        } else {
+            content
+        }
+    } else {
+        content
+    };
+
     let mut payload = json!({
         "key": key,
-        "content": content,
+        "content": final_content,
         "tier": tier.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("L2"),
         "kind": kind.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("fact"),
-        "store": store.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("user"),
+        "store": effective_store,
     });
-    if let Some(p) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        payload["project"] = Value::String(p.to_string());
-    }
-    if let Some(w) = workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        payload["workspace"] = Value::String(w.to_string());
+    if effective_store != "user" {
+        if let Some(p) = effective_project {
+            payload["project"] = Value::String(p.to_string());
+        }
+        if let Some(w) = workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            payload["workspace"] = Value::String(w.to_string());
+        }
     }
     if let Some(sc) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         payload["scope"] = Value::String(sc.to_string());
@@ -1278,13 +1308,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(payload["key"], "earthbound_tiles");
-        assert_eq!(payload["content"], "Retail tiles are 8x8");
+        assert_eq!(payload["content"], "[earthbound] Retail tiles are 8x8");
         assert_eq!(payload["tier"], "L2");
         assert_eq!(payload["kind"], "decision");
         assert_eq!(payload["store"], "user");
-        assert_eq!(payload["project"], "earthbound");
-        assert_eq!(payload["workspace"], "dev");
+        assert!(payload.get("project").is_none());
+        assert!(payload.get("workspace").is_none());
         assert_eq!(payload["cwd"], "/home/virant/dev/earthbound");
+
+        let kb_payload = build_memory_store_payload(
+            &[
+                "earthbound_tiles".into(),
+                "Retail tiles are 8x8".into(),
+                "--store".into(),
+                "kb".into(),
+            ],
+            Some("earthbound"),
+            Some("dev"),
+            Some("/home/virant/dev/earthbound"),
+        )
+        .unwrap();
+        assert_eq!(kb_payload["content"], "Retail tiles are 8x8");
+        assert_eq!(kb_payload["store"], "kb");
+        assert_eq!(kb_payload["project"], "earthbound");
+        assert_eq!(kb_payload["workspace"], "dev");
 
         // Missing content fails closed.
         assert!(build_memory_store_payload(&["only_key".into()], None, None, None).is_err());
