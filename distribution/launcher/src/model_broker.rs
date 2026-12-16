@@ -50,7 +50,12 @@ fn select(
         .unwrap_or(1024)
         .try_into()?;
     let policy = MemoryPolicy::new(store, limit_tokens)?;
-    let ctx = MemoryContext { query, persona, role };
+    let ctx = MemoryContext {
+        query,
+        persona,
+        role,
+        ..Default::default()
+    };
     let source = fetch_effective_memory(http, connection, &policy, &ctx, Some(recipient))?;
     let view = digest(&serde_json::to_vec(&source)?);
     let cache_key = digest(&serde_json::to_vec(&json!([

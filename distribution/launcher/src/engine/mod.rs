@@ -91,6 +91,9 @@ pub struct MemoryContext<'a> {
     pub query: Option<&'a str>,
     pub persona: Option<&'a str>,
     pub role: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+    pub cwd: Option<&'a str>,
 }
 
 /// Shared CLI arguments for launching the Radiance engine bridge.
@@ -335,6 +338,9 @@ pub fn fetch_effective_memory(
         let mut req = FetchRequest::query(query, policy.limit_tokens, &policy.store);
         req.persona = ctx.persona;
         req.role = ctx.role;
+        req.project = ctx.project;
+        req.workspace = ctx.workspace;
+        req.cwd = ctx.cwd;
         req.expected_recipient = recipient;
         fetch_request(http, connection, &req)?
     } else {
@@ -353,6 +359,9 @@ pub fn fetch_effective_memory(
         let mut req = FetchRequest::baseline(policy.limit_tokens, &policy.store);
         req.persona = ctx.persona;
         req.role = ctx.role;
+        req.project = ctx.project;
+        req.workspace = ctx.workspace;
+        req.cwd = ctx.cwd;
         req.expected_recipient = recipient;
         match fetch_request(http, connection, &req) {
             Ok(mut baseline)
