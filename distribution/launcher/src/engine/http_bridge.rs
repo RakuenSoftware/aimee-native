@@ -335,11 +335,9 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                     active_tools_bank = Some(bank);
                 }
                 Err(e) => {
-                    req.respond(json_error(
-                        503,
-                        &format!("Aimee native tools authority unavailable: {e}"),
-                    ))?;
-                    return Ok(());
+                    eprintln!(
+                        "aimee-native: native tools authority unavailable; continuing without native tools ({e})"
+                    );
                 }
             }
         }
@@ -619,7 +617,7 @@ mod tests {
         let upstream = Server::http("127.0.0.1:0").unwrap();
         let upstream_url = format!("http://{}", upstream.server_addr().to_ip().unwrap());
         std::thread::spawn(move || {
-            for req in upstream.incoming_requests().take(3) {
+            for req in upstream.incoming_requests().take(4) {
                 let _ = req.respond(Response::from_string(r#"{"ok":true}"#));
             }
         });
@@ -645,7 +643,7 @@ mod tests {
         };
 
         std::thread::spawn(move || {
-            for req in bridge.incoming_requests().take(6) {
+            for req in bridge.incoming_requests().take(7) {
                 let _ = handle_bridge_request(req, &http_bg, &conn, &policy, &backend);
             }
         });
@@ -687,5 +685,14 @@ mod tests {
             !attached.load(Ordering::SeqCst),
             "memory bank must not be attached when memory authority is unavailable"
         );
+        // Even with native tools requested, an unreachable Aimee server must not block inference.
+        let resp_tools = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .header("X-Aimee-Native-Tools", "true")
+            .json(&json!({"model": "gemma4-12b", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(resp_tools.status().as_u16(), 200);
+        assert_eq!(resp_tools.text().unwrap(), r#"{"ok":true}"#);
     }
 }
