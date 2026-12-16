@@ -9,8 +9,9 @@
 use super::{MemoryContext, MemoryPolicy, extract_task_hint, fetch_effective_memory};
 use crate::Config;
 use crate::native_tools::{
-    HybridLoopGuard, ModelToolDialect, NativeToolsBank, ToolsFetchRequest,
-    check_combined_native_budget, detect_dialect, estimate_tokens, execute_runtime_read,
+    HybridLoopGuard, ModelToolDialect, NativeToolsBank, NativeToolsTelemetry, ParsedCliCall,
+    ReadResultCache, ToolsFetchRequest, attach_triggered_grammar, check_combined_native_budget,
+    completion_to_sse_bytes, detect_dialect, estimate_tokens, execute_runtime_read_batch,
     extract_cli_calls_from_completion, fetch_native_tools, render_tool_bank_for_model,
     strip_completed_think,
 };
@@ -20,6 +21,7 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
@@ -77,6 +79,8 @@ pub fn serve_bridge<B: BridgeBackend>(
     let conn = Arc::new(connection);
     let policy = Arc::new(policy);
     let backend = Arc::new(backend);
+    let read_cache = Arc::new(ReadResultCache::new(Duration::from_secs(15), 128));
+    let telemetry = Arc::new(NativeToolsTelemetry::default());
 
     eprintln!(
         "Aimee Native ({}): listening on http://{} -> {} (store={})",
@@ -91,8 +95,18 @@ pub fn serve_bridge<B: BridgeBackend>(
         let conn = conn.clone();
         let policy = policy.clone();
         let backend = backend.clone();
+        let read_cache = read_cache.clone();
+        let telemetry = telemetry.clone();
         std::thread::spawn(move || {
-            if let Err(e) = handle_bridge_request(request, &http, &conn, &policy, backend.as_ref()) {
+            if let Err(e) = handle_bridge_request_with_state(
+                request,
+                &http,
+                &conn,
+                &policy,
+                backend.as_ref(),
+                Some(&read_cache),
+                Some(&telemetry),
+            ) {
                 eprintln!("Aimee Native ({}) error: {e:#}", backend.display_name());
             }
         });
@@ -102,14 +116,40 @@ pub fn serve_bridge<B: BridgeBackend>(
 
 /// Handle a single HTTP request against any [`BridgeBackend`].
 pub fn handle_bridge_request<B: BridgeBackend>(
-    mut req: tiny_http::Request,
+    req: tiny_http::Request,
     http: &Client,
     conn: &Config,
     policy: &MemoryPolicy,
     backend: &B,
 ) -> Result<()> {
+    handle_bridge_request_with_state(req, http, conn, policy, backend, None, None)
+}
+
+fn handle_bridge_request_with_state<B: BridgeBackend>(
+    mut req: tiny_http::Request,
+    http: &Client,
+    conn: &Config,
+    policy: &MemoryPolicy,
+    backend: &B,
+    read_cache: Option<&ReadResultCache>,
+    telemetry: Option<&NativeToolsTelemetry>,
+) -> Result<()> {
     let base = backend.upstream_url().trim_end_matches('/');
     let path = req.url().to_string();
+
+    if *req.method() == Method::Get && path == "/v1/native/telemetry" {
+        let snap = telemetry
+            .map(|t| t.snapshot())
+            .unwrap_or_else(|| NativeToolsTelemetry::default().snapshot());
+        let bytes = serde_json::to_vec(&snap).unwrap_or_default();
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+        req.respond(
+            Response::from_data(bytes)
+                .with_status_code(StatusCode(200))
+                .with_header(header),
+        )?;
+        return Ok(());
+    }
 
     let is_passthrough_get = matches!(path.as_str(), "/v1/models" | "/health" | "/v1/health")
         || backend.extra_get_routes().iter().any(|r| *r == path);
@@ -207,6 +247,58 @@ pub fn handle_bridge_request<B: BridgeBackend>(
             };
             match fetch_native_tools(http, conn, &tools_req) {
                 Ok(bank) => {
+                    // Resolve up to 2 speculative prefetch hints into Slot 2 (bounded + cached).
+                    if !primitive.prefetch_hints.is_empty() {
+                        let mut pf_calls: Vec<ParsedCliCall> = Vec::new();
+                        for (i, h) in primitive.prefetch_hints.iter().take(2).enumerate() {
+                            let cmd = if h.kind == "path" {
+                                "index structure"
+                            } else {
+                                "index find"
+                            };
+                            pf_calls.push(ParsedCliCall {
+                                id: format!("prefetch_{i}"),
+                                command: cmd.into(),
+                                args: vec![h.value.clone()],
+                            });
+                        }
+                        let mut pf_batch = Vec::new();
+                        for c in &pf_calls {
+                            if let Some(spec) = bank.lookup(&c.command) {
+                                if spec.execution == "runtime_read" {
+                                    pf_batch.push((c, spec));
+                                }
+                            }
+                        }
+                        if !pf_batch.is_empty() {
+                            let pf_res = execute_runtime_read_batch(
+                                http,
+                                conn,
+                                &pf_batch,
+                                512,
+                                read_cache,
+                                telemetry,
+                            );
+                            let mut lines = Vec::new();
+                            for ((call, _), val) in pf_batch.iter().zip(pf_res.iter()) {
+                                if val.get("error").is_none() {
+                                    if let Some(t) = telemetry {
+                                        t.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    lines.push(format!(
+                                        "- [prefetch {} {}] {}",
+                                        call.command,
+                                        call.args.join(" "),
+                                        val
+                                    ));
+                                }
+                            }
+                            if !lines.is_empty() {
+                                primitive.prefetch_context = Some(lines.join("\n"));
+                            }
+                        }
+                    }
+
                     let rendered = render_tool_bank_for_model(&model, &bank);
                     let slot0_tok = primitive
                         .instructions
@@ -218,7 +310,12 @@ pub fn handle_bridge_request<B: BridgeBackend>(
                         .records
                         .iter()
                         .map(|r| estimate_tokens(&r.content))
-                        .sum();
+                        .sum::<u32>()
+                        + primitive
+                            .prefetch_context
+                            .as_deref()
+                            .map(estimate_tokens)
+                            .unwrap_or(0);
                     if let Err(e) = check_combined_native_budget(
                         req_native_budget,
                         slot0_tok,
@@ -230,6 +327,7 @@ pub fn handle_bridge_request<B: BridgeBackend>(
                     }
                     primitive.tool_bank = Some(rendered);
                     primitive.tool_bank_digest = Some(bank.digest.clone());
+                    attach_triggered_grammar(&model, &bank, &mut body);
                     active_tools_bank = Some(bank);
                 }
                 Err(e) => {
@@ -252,17 +350,18 @@ pub fn handle_bridge_request<B: BridgeBackend>(
 
         let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
         if let Some(ref bank) = active_tools_bank {
-            if !is_stream {
-                return run_hybrid_cli_loop(
-                    req,
-                    http,
-                    conn,
-                    &format!("{base}{path}"),
-                    &model,
-                    bank,
-                    body,
-                );
-            }
+            return run_hybrid_cli_loop(
+                req,
+                http,
+                conn,
+                &format!("{base}{path}"),
+                &model,
+                bank,
+                body,
+                is_stream,
+                read_cache,
+                telemetry,
+            );
         }
 
         let upstream = http
@@ -291,10 +390,41 @@ pub fn handle_bridge_request<B: BridgeBackend>(
     Ok(())
 }
 
-/// Bounded hybrid CLI loop: executes server-declared `runtime_read` calls via
-/// enrolled `POST /v1/commands/<method>` (`for_model: true`), prunes completed
-/// `<think>` blocks, enforces dedup + `max_hops`, and returns immediately on
-/// any `passthrough` call (e.g. `git`, `memory store`, `delegate`).
+fn respond_completion_or_sse(
+    req: tiny_http::Request,
+    status: u16,
+    raw_bytes: Vec<u8>,
+    parsed: Option<&Value>,
+    as_sse: bool,
+) -> Result<()> {
+    if as_sse && status == 200 {
+        if let Some(v) = parsed {
+            let sse = completion_to_sse_bytes(v);
+            let header =
+                Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
+            req.respond(
+                Response::from_data(sse)
+                    .with_status_code(StatusCode(200))
+                    .with_header(header),
+            )?;
+            return Ok(());
+        }
+    }
+    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+    req.respond(
+        Response::from_data(raw_bytes)
+            .with_status_code(StatusCode(status))
+            .with_header(header),
+    )?;
+    Ok(())
+}
+
+/// Bounded hybrid CLI loop (supports both `stream: false` and `stream: true`):
+/// executes server-declared `runtime_read` calls concurrently (fan-out, batch = 1 hop)
+/// via enrolled `POST /v1/commands/<method>` (`for_model: true`) with short-TTL caching,
+/// prunes completed `<think>` blocks, enforces dedup + `max_hops`, and returns immediately
+/// on any `passthrough` call (e.g. `git`, `memory store`, `delegate`).
+#[allow(clippy::too_many_arguments)]
 fn run_hybrid_cli_loop(
     req: tiny_http::Request,
     http: &Client,
@@ -303,7 +433,18 @@ fn run_hybrid_cli_loop(
     model: &str,
     bank: &NativeToolsBank,
     mut body: Value,
+    as_sse: bool,
+    read_cache: Option<&ReadResultCache>,
+    telemetry: Option<&NativeToolsTelemetry>,
 ) -> Result<()> {
+    if let Some(t) = telemetry {
+        t.turns_total.fetch_add(1, Ordering::Relaxed);
+    }
+    if as_sse {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("stream".into(), Value::Bool(false));
+        }
+    }
     let mut guard = HybridLoopGuard::from_policy(&bank.loop_policy);
     let dialect = detect_dialect(model);
 
@@ -317,38 +458,17 @@ fn run_hybrid_cli_loop(
         let bytes = upstream.bytes()?.to_vec();
 
         if status != 200 {
-            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-            req.respond(
-                Response::from_data(bytes)
-                    .with_status_code(StatusCode(status))
-                    .with_header(header),
-            )?;
-            return Ok(());
+            return respond_completion_or_sse(req, status, bytes, None, as_sse);
         }
 
         let resp_json: Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
-            Err(_) => {
-                let header =
-                    Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-                req.respond(
-                    Response::from_data(bytes)
-                        .with_status_code(StatusCode(status))
-                        .with_header(header),
-                )?;
-                return Ok(());
-            }
+            Err(_) => return respond_completion_or_sse(req, status, bytes, None, as_sse),
         };
 
         let calls = extract_cli_calls_from_completion(&resp_json);
         if calls.is_empty() {
-            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-            req.respond(
-                Response::from_data(bytes)
-                    .with_status_code(StatusCode(status))
-                    .with_header(header),
-            )?;
-            return Ok(());
+            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
 
         // If any call is unknown or passthrough (e.g. git, memory store, delegate),
@@ -365,13 +485,10 @@ fn run_hybrid_cli_loop(
             }
         }
         if !all_runtime_read {
-            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-            req.respond(
-                Response::from_data(bytes)
-                    .with_status_code(StatusCode(status))
-                    .with_header(header),
-            )?;
-            return Ok(());
+            if let Some(t) = telemetry {
+                t.passthrough_returns.fetch_add(1, Ordering::Relaxed);
+            }
+            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
 
         let assistant_raw = resp_json
@@ -388,40 +505,72 @@ fn run_hybrid_cli_loop(
             assistant_raw.to_string()
         };
 
-        let mut observations = Vec::new();
-        for (call, spec) in calls.iter().zip(specs.iter()) {
-            let obs = match guard.check_and_record(call) {
-                Ok(()) => match execute_runtime_read(
-                    http,
-                    conn,
-                    spec,
-                    &call.args,
-                    bank.loop_policy.max_result_tokens,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => json!({"error": format!("{e}")}),
-                },
-                Err(redirect) => json!({"redirect": redirect}),
-            };
-            let obs_str = serde_json::to_string(&obs).unwrap_or_else(|_| "{}".into());
-            let wrapped = match dialect {
-                ModelToolDialect::Gemma4 => format!("<|tool_response>{obs_str}<tool_response|>"),
-                _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
-            };
-            observations.push(wrapped);
+        let mut observations = Vec::with_capacity(calls.len());
+        match guard.begin_hop() {
+            Err(redirect) => {
+                let obs_str = serde_json::to_string(&json!({"redirect": redirect}))
+                    .unwrap_or_else(|_| "{}".into());
+                let wrapped = match dialect {
+                    ModelToolDialect::Gemma4 => format!("<|tool_response>{obs_str}<tool_response|>"),
+                    _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
+                };
+                observations.push(wrapped);
+            }
+            Ok(()) => {
+                if let Some(t) = telemetry {
+                    t.runtime_read_hops.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut exec_indices = Vec::new();
+                let mut exec_batch = Vec::new();
+                let mut slot_obs: Vec<Option<Value>> = vec![None; calls.len()];
+
+                for (idx, (call, spec)) in calls.iter().zip(specs.iter()).enumerate() {
+                    match guard.check_dedup(call) {
+                        Ok(()) => {
+                            exec_indices.push(idx);
+                            exec_batch.push((call, *spec));
+                        }
+                        Err(redirect) => {
+                            if let Some(t) = telemetry {
+                                t.dedup_intercepts.fetch_add(1, Ordering::Relaxed);
+                            }
+                            slot_obs[idx] = Some(json!({"redirect": redirect}));
+                        }
+                    }
+                }
+
+                if !exec_batch.is_empty() {
+                    let batch_results = execute_runtime_read_batch(
+                        http,
+                        conn,
+                        &exec_batch,
+                        bank.loop_policy.max_result_tokens,
+                        read_cache,
+                        telemetry,
+                    );
+                    for (idx, val) in exec_indices.into_iter().zip(batch_results.into_iter()) {
+                        slot_obs[idx] = Some(val);
+                    }
+                }
+
+                for obs in slot_obs.into_iter().flatten() {
+                    let obs_str = serde_json::to_string(&obs).unwrap_or_else(|_| "{}".into());
+                    let wrapped = match dialect {
+                        ModelToolDialect::Gemma4 => {
+                            format!("<|tool_response>{obs_str}<tool_response|>")
+                        }
+                        _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
+                    };
+                    observations.push(wrapped);
+                }
+            }
         }
 
         if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
             messages.push(json!({"role": "assistant", "content": assistant_clean}));
             messages.push(json!({"role": "user", "content": observations.join("\n")}));
         } else {
-            let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-            req.respond(
-                Response::from_data(bytes)
-                    .with_status_code(StatusCode(status))
-                    .with_header(header),
-            )?;
-            return Ok(());
+            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
     }
 }

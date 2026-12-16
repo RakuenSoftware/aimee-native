@@ -8,8 +8,9 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs,
-    extract_task_hint as shared_extract_task_hint, format_memory_text as shared_format_memory_text,
+    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs, compute_static_bank_identity,
+    extract_task_hint as shared_extract_task_hint, format_dynamic_memory_text,
+    format_memory_text as shared_format_memory_text, format_static_bank_text,
 };
 pub use super::{SUPPORTED_MODELS, compute_bank_identity};
 use crate::Config;
@@ -168,15 +169,60 @@ pub fn sync_bank_with_radiance(
         state.lock().unwrap().remove(model, &bank_id);
     }
 
-    let text = format_memory_text(primitive);
+    // Two-bank prefix split when Slot 1 (Native CLI Tool Bank) is active:
+    // prepare/reuse static_bank_id (Slot 0 Persona + Slot 1 Tools, with QSA
+    // pinning hint for Qwen4) and branch Slot 2 (Memory + Prefetch) from it.
+    let mut parent_bank_id: Option<String> = None;
+    if primitive.tool_bank.is_some() {
+        if let Some((static_id, static_rev)) = compute_static_bank_identity(model, primitive) {
+            let static_warm = state.lock().unwrap().contains(model, &static_id);
+            if !static_warm {
+                let static_text = format_static_bank_text(primitive);
+                let pin_qsa = model.to_ascii_lowercase().contains("qwen4");
+                if let Ok(sresp) = http
+                    .post(format!("{base}/v1/native/banks"))
+                    .json(&json!({
+                        "model": model,
+                        "id": static_id,
+                        "revision": static_rev,
+                        "text": static_text,
+                        "pin_qsa": pin_qsa,
+                    }))
+                    .send()
+                {
+                    if sresp.status().is_success() {
+                        let _ = state.lock().unwrap().record_and_evict(model, static_id.clone());
+                        parent_bank_id = Some(static_id);
+                    }
+                }
+            } else {
+                state.lock().unwrap().touch(model, &static_id);
+                parent_bank_id = Some(static_id);
+            }
+        }
+    }
+
+    let text = if parent_bank_id.is_some() {
+        let dyn_text = format_dynamic_memory_text(primitive);
+        if dyn_text.is_empty() {
+            return Ok(parent_bank_id);
+        }
+        dyn_text
+    } else {
+        format_memory_text(primitive)
+    };
+    let mut bank_payload = json!({
+        "model": model,
+        "id": bank_id,
+        "revision": revision,
+        "text": text,
+    });
+    if let Some(ref pid) = parent_bank_id {
+        bank_payload["parent_bank_id"] = Value::String(pid.clone());
+    }
     let resp = http
         .post(format!("{base}/v1/native/banks"))
-        .json(&json!({
-            "model": model,
-            "id": bank_id,
-            "revision": revision,
-            "text": text,
-        }))
+        .json(&bank_payload)
         .send()
         .context("failed to reach Radiance /v1/native/banks")?;
     ensure!(
@@ -269,6 +315,8 @@ mod tests {
             instructions: None,
             tool_bank: None,
             tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
             records: vec![SourceRecord {
                 id: 7,
                 content: "Project codename is ORION-7742.".into(),
@@ -456,6 +504,8 @@ mod tests {
             instructions: None,
             tool_bank: None,
             tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
             records: Vec::new(),
         };
 
@@ -497,6 +547,8 @@ mod tests {
             instructions: Some("## Persona\nEngineer".into()),
             tool_bank: None,
             tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
             records: Vec::new(),
         };
         let id = sync_bank_with_radiance(&http, &url, &state, "qwen4", &instr_only)

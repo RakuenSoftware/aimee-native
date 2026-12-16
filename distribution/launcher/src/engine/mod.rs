@@ -343,6 +343,8 @@ pub fn fetch_effective_memory(
             instructions: None,
             tool_bank: None,
             tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
             records: Vec::new(),
         }
     };
@@ -448,10 +450,55 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
     )
 }
 
-/// Render ordered 3-slot native prefix: Slot 0 (persona/role instructions),
-/// Slot 1 (per-model Native CLI Tool Bank), and Slot 2 (bulleted Aimee memory
-/// records) into canonical text for native-bank prefill.
-pub fn format_memory_text(primitive: &Primitive) -> String {
+/// Deterministic identity for the static prefix bank (Slot 0 Persona + Slot 1
+/// Native CLI Tool Bank), enabling Radiance/vLLM to keep Slots 0+1 warm across
+/// turns while Slot 2 (Memory + Prefetch) updates dynamically.
+pub fn compute_static_bank_identity(model: &str, primitive: &Primitive) -> Option<(String, String)> {
+    let instr = primitive
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tdig = primitive
+        .tool_bank_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tb = primitive
+        .tool_bank
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if instr.is_none() && tdig.is_none() && tb.is_none() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"static-v1\n");
+    hasher.update(model.as_bytes());
+    hasher.update(b"\n");
+    if let Some(i) = instr {
+        hasher.update(b"instructions:");
+        hasher.update(i.as_bytes());
+        hasher.update(b"\n");
+    }
+    if let Some(d) = tdig {
+        hasher.update(b"tools:");
+        hasher.update(d.as_bytes());
+        hasher.update(b"\n");
+    } else if let Some(t) = tb {
+        hasher.update(b"tools_text:");
+        hasher.update(t.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hex::encode(hasher.finalize());
+    Some((
+        format!("aimee-static-{}", &digest[..20]),
+        format!("sha256:{}", &digest[..16]),
+    ))
+}
+
+/// Render only the static prefix bank (Slot 0 Persona -> Slot 1 Native CLI Tool Bank).
+pub fn format_static_bank_text(primitive: &Primitive) -> String {
     let mut out = String::new();
     if let Some(instr) = primitive
         .instructions
@@ -472,6 +519,12 @@ pub fn format_memory_text(primitive: &Primitive) -> String {
         }
         out.push_str(tb);
     }
+    out
+}
+
+/// Render only the dynamic Slot-2 content (memory records + resolved prefetch context).
+pub fn format_dynamic_memory_text(primitive: &Primitive) -> String {
+    let mut out = String::new();
     for rec in &primitive.records {
         if !out.is_empty() {
             out.push('\n');
@@ -479,7 +532,32 @@ pub fn format_memory_text(primitive: &Primitive) -> String {
         out.push_str("- ");
         out.push_str(rec.content.trim());
     }
+    if let Some(pf) = primitive
+        .prefetch_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(pf);
+    }
     out
+}
+
+/// Render ordered 3-slot native prefix: Slot 0 (persona/role instructions),
+/// Slot 1 (per-model Native CLI Tool Bank), and Slot 2 (bulleted Aimee memory
+/// records + resolved prefetch context) into canonical text for native-bank prefill.
+pub fn format_memory_text(primitive: &Primitive) -> String {
+    let static_part = format_static_bank_text(primitive);
+    let dynamic_part = format_dynamic_memory_text(primitive);
+    match (static_part.is_empty(), dynamic_part.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => static_part,
+        (true, false) => dynamic_part,
+        (false, false) => format!("{static_part}\n{dynamic_part}"),
+    }
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
