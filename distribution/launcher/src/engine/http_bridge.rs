@@ -12,9 +12,9 @@ use crate::Config;
 use crate::native_tools::{
     HybridLoopGuard, ModelToolDialect, NativeToolsBank, NativeToolsTelemetry, ParsedCliCall,
     ReadResultCache, ToolsFetchRequest, attach_triggered_grammar, check_combined_native_budget,
-    completion_to_sse_bytes, detect_dialect, estimate_tokens, execute_runtime_read_batch,
-    extract_cli_calls_from_completion, fetch_native_tools, render_tool_bank_for_model,
-    strip_completed_think,
+    completion_to_sse_bytes, detect_dialect, estimate_tokens, execute_runtime_batch,
+    execute_runtime_read_batch, extract_cli_calls_from_completion, fetch_native_tools,
+    is_runtime_executable, render_tool_bank_for_model, strip_completed_think,
 };
 use crate::primitive::Primitive;
 use anyhow::{Context, Result};
@@ -471,6 +471,9 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 is_stream,
                 read_cache,
                 telemetry,
+                ctx.project,
+                ctx.workspace,
+                ctx.cwd,
             );
         }
 
@@ -545,6 +548,9 @@ fn run_hybrid_cli_loop(
     as_sse: bool,
     read_cache: Option<&ReadResultCache>,
     telemetry: Option<&NativeToolsTelemetry>,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    cwd: Option<&str>,
 ) -> Result<()> {
     if let Some(t) = telemetry {
         t.turns_total.fetch_add(1, Ordering::Relaxed);
@@ -579,20 +585,20 @@ fn run_hybrid_cli_loop(
             return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
 
-        // If any call is unknown or passthrough (e.g. git, memory store, delegate),
+        // If any call is unknown or client-passthrough (e.g. git, delegate),
         // return immediately to Aimee / the caller without executing in-runtime.
         let mut specs = Vec::with_capacity(calls.len());
-        let mut all_runtime_read = true;
+        let mut all_runtime_exec = true;
         for call in &calls {
             match bank.lookup(&call.command) {
-                Some(spec) if spec.execution == "runtime_read" => specs.push(spec),
+                Some(spec) if is_runtime_executable(spec) => specs.push(spec),
                 _ => {
-                    all_runtime_read = false;
+                    all_runtime_exec = false;
                     break;
                 }
             }
         }
-        if !all_runtime_read {
+        if !all_runtime_exec {
             if let Some(t) = telemetry {
                 t.passthrough_returns.fetch_add(1, Ordering::Relaxed);
             }
@@ -648,13 +654,16 @@ fn run_hybrid_cli_loop(
                 }
 
                 if !exec_batch.is_empty() {
-                    let batch_results = execute_runtime_read_batch(
+                    let batch_results = execute_runtime_batch(
                         http,
                         conn,
                         &exec_batch,
                         bank.loop_policy.max_result_tokens,
                         read_cache,
                         telemetry,
+                        project,
+                        workspace,
+                        cwd,
                     );
                     for (idx, val) in exec_indices.into_iter().zip(batch_results) {
                         slot_obs[idx] = Some(val);
