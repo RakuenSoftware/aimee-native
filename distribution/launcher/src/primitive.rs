@@ -175,6 +175,9 @@ pub struct FetchRequest<'a> {
     pub store: &'a str,
     pub persona: Option<&'a str>,
     pub role: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+    pub cwd: Option<&'a str>,
     /// When `Some`, verifies the live thin-client enrollment matches this recipient.
     pub expected_recipient: Option<&'a str>,
 }
@@ -188,6 +191,9 @@ impl<'a> FetchRequest<'a> {
             store,
             persona: None,
             role: None,
+            project: None,
+            workspace: None,
+            cwd: None,
             expected_recipient: None,
         }
     }
@@ -200,6 +206,9 @@ impl<'a> FetchRequest<'a> {
             store,
             persona: None,
             role: None,
+            project: None,
+            workspace: None,
+            cwd: None,
             expected_recipient: None,
         }
     }
@@ -225,6 +234,15 @@ impl<'a> FetchRequest<'a> {
         }
         if let Some(r) = self.role.filter(|s| !s.trim().is_empty()) {
             payload["role"] = serde_json::Value::String(r.trim().to_string());
+        }
+        if let Some(proj) = self.project.filter(|s| !s.trim().is_empty()) {
+            payload["project"] = serde_json::Value::String(proj.trim().to_string());
+        }
+        if let Some(ws) = self.workspace.filter(|s| !s.trim().is_empty()) {
+            payload["workspace"] = serde_json::Value::String(ws.trim().to_string());
+        }
+        if let Some(cwd) = self.cwd.filter(|s| !s.trim().is_empty()) {
+            payload["cwd"] = serde_json::Value::String(cwd.trim().to_string());
         }
         Ok(payload)
     }

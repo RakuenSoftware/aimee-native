@@ -73,6 +73,48 @@ fn is_short_utility_request(body: &Value) -> bool {
     !has_tools && no_thinking && matches!(max_tokens, Some(1..=512))
 }
 
+/// Extract `(project, cwd)` from explicit system/user working-directory markers
+/// (such as Claude Code's `Primary working directory: /path/to/<project>` line)
+/// when no explicit `X-Aimee-Project` / `X-Aimee-Cwd` header was provided.
+fn extract_project_hint(body: &Value) -> (Option<String>, Option<String>) {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    const PREFIXES: &[&str] = &["Primary working directory:", "Working directory:"];
+    for msg in messages {
+        let texts: Vec<&str> = match msg.get("content") {
+            Some(Value::String(s)) => vec![s.as_str()],
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for text in texts {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                for prefix in PREFIXES {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        let raw_path = rest.trim().trim_end_matches('/');
+                        if !raw_path.is_empty() && raw_path.len() <= 512 {
+                            let base = raw_path
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            let proj = (!base.is_empty()
+                                && !matches!(base, "tmp" | "home" | "root" | "var" | "opt"))
+                            .then(|| base.to_string());
+                            return (proj, Some(raw_path.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
 pub fn json_error(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(&json!({"error": {"message": msg, "type": "aimee_native_error"}}))
         .unwrap_or_default();
@@ -195,6 +237,9 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
     if *req.method() == Method::Post && matches!(path.as_str(), "/v1/chat/completions" | "/chat/completions") {
         let mut req_persona: Option<String> = None;
         let mut req_role: Option<String> = None;
+        let mut req_project: Option<String> = None;
+        let mut req_workspace: Option<String> = None;
+        let mut req_cwd: Option<String> = None;
         let mut req_native_tools = policy.native_tools;
         let mut req_native_budget = policy.native_budget_tokens;
         for h in req.headers() {
@@ -207,6 +252,21 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 let v = h.value.as_str().trim();
                 if !v.is_empty() {
                     req_role = Some(v.to_string());
+                }
+            } else if h.field.equiv("X-Aimee-Project") {
+                let v = h.value.as_str().trim();
+                if !v.is_empty() {
+                    req_project = Some(v.to_string());
+                }
+            } else if h.field.equiv("X-Aimee-Workspace") {
+                let v = h.value.as_str().trim();
+                if !v.is_empty() {
+                    req_workspace = Some(v.to_string());
+                }
+            } else if h.field.equiv("X-Aimee-Cwd") {
+                let v = h.value.as_str().trim();
+                if !v.is_empty() {
+                    req_cwd = Some(v.to_string());
                 }
             } else if h.field.equiv("X-Aimee-Native-Tools") {
                 let v = h.value.as_str().trim();
@@ -242,10 +302,22 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
 
         let skip_injection = is_short_utility_request(&body);
         let task_hint = extract_task_hint(&body);
+        if req_project.is_none() || req_cwd.is_none() {
+            let (inferred_project, inferred_cwd) = extract_project_hint(&body);
+            if req_project.is_none() {
+                req_project = inferred_project;
+            }
+            if req_cwd.is_none() {
+                req_cwd = inferred_cwd;
+            }
+        }
         let ctx = MemoryContext {
             query: task_hint.as_deref(),
             persona: req_persona.as_deref(),
             role: req_role.as_deref(),
+            project: req_project.as_deref(),
+            workspace: req_workspace.as_deref(),
+            cwd: req_cwd.as_deref(),
         };
         let mut primitive: Option<Primitive> = if skip_injection {
             None
@@ -756,5 +828,23 @@ mod tests {
             "max_tokens": 64,
             "messages": [{"role": "user", "content": "reasoning unset"}]
         })));
+    }
+
+    #[test]
+    fn extract_project_hint_reads_working_directory_from_system_message() {
+        let (proj, cwd) = extract_project_hint(&json!({
+            "messages": [
+                {"role": "system", "content": "Environment:\nPrimary working directory: /home/virant/dev/wildside\nPlatform: linux"},
+                {"role": "user", "content": "fix bug"}
+            ]
+        }));
+        assert_eq!(proj.as_deref(), Some("wildside"));
+        assert_eq!(cwd.as_deref(), Some("/home/virant/dev/wildside"));
+
+        let (none_proj, none_cwd) = extract_project_hint(&json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }));
+        assert!(none_proj.is_none());
+        assert!(none_cwd.is_none());
     }
 }
