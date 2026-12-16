@@ -254,7 +254,8 @@ impl BridgeBackend for RadianceBridgeBackend {
 
 /// Serve an OpenAI-compatible HTTP bridge in front of Radiance backed by Aimee native memory.
 pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<()> {
-    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?;
+    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
