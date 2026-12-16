@@ -173,8 +173,8 @@ pub fn sync_bank_with_radiance(
     // prepare/reuse static_bank_id (Slot 0 Persona + Slot 1 Tools, with QSA
     // pinning hint for Qwen4) and branch Slot 2 (Memory + Prefetch) from it.
     let mut parent_bank_id: Option<String> = None;
-    if primitive.tool_bank.is_some() {
-        if let Some((static_id, static_rev)) = compute_static_bank_identity(model, primitive) {
+    if primitive.tool_bank.is_some()
+        && let Some((static_id, static_rev)) = compute_static_bank_identity(model, primitive) {
             let static_warm = state.lock().unwrap().contains(model, &static_id);
             if !static_warm {
                 let static_text = format_static_bank_text(primitive);
@@ -189,18 +189,15 @@ pub fn sync_bank_with_radiance(
                         "pin_qsa": pin_qsa,
                     }))
                     .send()
-                {
-                    if sresp.status().is_success() {
+                    && sresp.status().is_success() {
                         let _ = state.lock().unwrap().record_and_evict(model, static_id.clone());
                         parent_bank_id = Some(static_id);
                     }
-                }
             } else {
                 state.lock().unwrap().touch(model, &static_id);
                 parent_bank_id = Some(static_id);
             }
         }
-    }
 
     let text = if parent_bank_id.is_some() {
         let dyn_text = format_dynamic_memory_text(primitive);

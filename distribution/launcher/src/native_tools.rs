@@ -231,7 +231,7 @@ pub fn fetch_native_tools_with_token(
 
 /// Conservative 4-bytes/token estimator matching Aimee's server-side accounting.
 pub fn estimate_tokens(text: &str) -> u32 {
-    ((text.len() + 3) / 4) as u32
+    text.len().div_ceil(4) as u32
 }
 
 /// Enforce the configurable combined `aimee-native` ceiling (default 16,384)
@@ -485,10 +485,10 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
                 });
                 seq += 1;
             }
-        } else if let Ok(v) = serde_json::from_str::<Value>(block) {
-            if v.get("name").and_then(|x| x.as_str()) == Some("aimee_cli") {
-                if let Some(arguments) = v.get("arguments") {
-                    if let Some(command) = arguments.get("command").and_then(|x| x.as_str()) {
+        } else if let Ok(v) = serde_json::from_str::<Value>(block)
+            && v.get("name").and_then(|x| x.as_str()) == Some("aimee_cli")
+                && let Some(arguments) = v.get("arguments")
+                    && let Some(command) = arguments.get("command").and_then(|x| x.as_str()) {
                         calls.push(ParsedCliCall {
                             id: format!("call_hermes_{seq}"),
                             command: command.trim().to_string(),
@@ -496,9 +496,6 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
                         });
                         seq += 1;
                     }
-                }
-            }
-        }
     }
 
     // 2. Gemma4 `<|tool_call>call:aimee_cli{command:"...",args:[...]}<tool_call|>` blocks.
@@ -517,8 +514,8 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
                 .replace("command:", "\"command\":")
                 .replace("args:", "\"args\":")
         );
-        if let Ok(v) = serde_json::from_str::<Value>(&jsonish) {
-            if let Some(command) = v.get("command").and_then(|x| x.as_str()) {
+        if let Ok(v) = serde_json::from_str::<Value>(&jsonish)
+            && let Some(command) = v.get("command").and_then(|x| x.as_str()) {
                 calls.push(ParsedCliCall {
                     id: format!("call_gemma_{seq}"),
                     command: command.trim().to_string(),
@@ -526,7 +523,6 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
                 });
                 seq += 1;
             }
-        }
     }
 
     calls
@@ -604,11 +600,14 @@ impl HybridLoopGuard {
     }
 }
 
+type ReadCacheKey = (String, Vec<String>);
+type ReadCacheMap = HashMap<ReadCacheKey, (Instant, Value)>;
+
 /// Short-TTL read cache for `runtime_read` CLI calls and Slot-2 prefetch lookups.
 pub struct ReadResultCache {
     ttl: Duration,
     max_entries: usize,
-    entries: Mutex<HashMap<(String, Vec<String>), (Instant, Value)>>,
+    entries: Mutex<ReadCacheMap>,
 }
 
 impl ReadResultCache {
@@ -708,25 +707,23 @@ pub fn execute_runtime_read_batch(
     cache: Option<&ReadResultCache>,
     telemetry: Option<&NativeToolsTelemetry>,
 ) -> Vec<Value> {
-    if batch.len() > 1 {
-        if let Some(t) = telemetry {
+    if batch.len() > 1
+        && let Some(t) = telemetry {
             t.parallel_batches.fetch_add(1, Ordering::Relaxed);
         }
-    }
     let started = Instant::now();
     let results = std::thread::scope(|s| {
         let handles: Vec<_> = batch
             .iter()
             .map(|(call, spec)| {
                 s.spawn(move || {
-                    if let Some(c) = cache {
-                        if let Some(hit) = c.get(&spec.method, &call.args) {
+                    if let Some(c) = cache
+                        && let Some(hit) = c.get(&spec.method, &call.args) {
                             if let Some(t) = telemetry {
                                 t.read_cache_hits.fetch_add(1, Ordering::Relaxed);
                             }
                             return hit;
                         }
-                    }
                     match execute_runtime_read(http, connection, spec, &call.args, max_result_tokens)
                     {
                         Ok(v) => {

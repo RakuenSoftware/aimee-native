@@ -191,13 +191,11 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             } else if h.field.equiv("X-Aimee-Native-Tools") {
                 let v = h.value.as_str().trim();
                 req_native_tools = matches!(v, "1" | "true" | "yes" | "on");
-            } else if h.field.equiv("X-Aimee-Native-Budget") {
-                if let Ok(n) = h.value.as_str().trim().parse::<u32>() {
-                    if n >= 512 {
+            } else if h.field.equiv("X-Aimee-Native-Budget")
+                && let Ok(n) = h.value.as_str().trim().parse::<u32>()
+                    && n >= 512 {
                         req_native_budget = n;
                     }
-                }
-            }
         }
         let mut raw = Vec::new();
         req.as_reader().take(64 * 1024 * 1024).read_to_end(&mut raw)?;
@@ -264,11 +262,10 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                         }
                         let mut pf_batch = Vec::new();
                         for c in &pf_calls {
-                            if let Some(spec) = bank.lookup(&c.command) {
-                                if spec.execution == "runtime_read" {
+                            if let Some(spec) = bank.lookup(&c.command)
+                                && spec.execution == "runtime_read" {
                                     pf_batch.push((c, spec));
                                 }
-                            }
                         }
                         if !pf_batch.is_empty() {
                             let pf_res = execute_runtime_read_batch(
@@ -397,8 +394,8 @@ fn respond_completion_or_sse(
     parsed: Option<&Value>,
     as_sse: bool,
 ) -> Result<()> {
-    if as_sse && status == 200 {
-        if let Some(v) = parsed {
+    if as_sse && status == 200
+        && let Some(v) = parsed {
             let sse = completion_to_sse_bytes(v);
             let header =
                 Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
@@ -409,7 +406,6 @@ fn respond_completion_or_sse(
             )?;
             return Ok(());
         }
-    }
     let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     req.respond(
         Response::from_data(raw_bytes)
@@ -440,11 +436,10 @@ fn run_hybrid_cli_loop(
     if let Some(t) = telemetry {
         t.turns_total.fetch_add(1, Ordering::Relaxed);
     }
-    if as_sse {
-        if let Some(obj) = body.as_object_mut() {
+    if as_sse
+        && let Some(obj) = body.as_object_mut() {
             obj.insert("stream".into(), Value::Bool(false));
         }
-    }
     let mut guard = HybridLoopGuard::from_policy(&bank.loop_policy);
     let dialect = detect_dialect(model);
 
@@ -548,7 +543,7 @@ fn run_hybrid_cli_loop(
                         read_cache,
                         telemetry,
                     );
-                    for (idx, val) in exec_indices.into_iter().zip(batch_results.into_iter()) {
+                    for (idx, val) in exec_indices.into_iter().zip(batch_results) {
                         slot_obs[idx] = Some(val);
                     }
                 }
