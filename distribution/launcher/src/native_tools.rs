@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Default combined token ceiling across ALL `aimee-native` slots
 /// (Slot 0 Persona/Role + Slot 1 Native CLI Tool Bank + Slot 2 Memory/Prefetch).
@@ -576,18 +579,234 @@ impl HybridLoopGuard {
         }
     }
 
-    pub fn check_and_record(&mut self, call: &ParsedCliCall) -> std::result::Result<(), &'static str> {
+    /// Begin one assistant turn batch (counts an entire parallel fan-out as 1 hop).
+    pub fn begin_hop(&mut self) -> std::result::Result<(), &'static str> {
         if self.hops_used >= self.max_hops {
             return Err("hop limit reached; synthesize the answer from gathered evidence");
         }
+        self.hops_used += 1;
+        Ok(())
+    }
+
+    /// Check and record exact-call deduplication for one call within the current hop.
+    pub fn check_dedup(&mut self, call: &ParsedCliCall) -> std::result::Result<(), &'static str> {
         let key = (call.command.clone(), call.args.clone());
         if self.dedup && self.seen.contains(&key) {
             return Err("identical call already ran this turn; broaden query or answer directly");
         }
         self.seen.insert(key);
-        self.hops_used += 1;
         Ok(())
     }
+
+    pub fn check_and_record(&mut self, call: &ParsedCliCall) -> std::result::Result<(), &'static str> {
+        self.begin_hop()?;
+        self.check_dedup(call)
+    }
+}
+
+/// Short-TTL read cache for `runtime_read` CLI calls and Slot-2 prefetch lookups.
+pub struct ReadResultCache {
+    ttl: Duration,
+    max_entries: usize,
+    entries: Mutex<HashMap<(String, Vec<String>), (Instant, Value)>>,
+}
+
+impl ReadResultCache {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(8),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn get(&self, method: &str, args: &[String]) -> Option<Value> {
+        let mut map = self.entries.lock().ok()?;
+        let key = (method.to_string(), args.to_vec());
+        if let Some((ts, val)) = map.get(&key) {
+            if ts.elapsed() <= self.ttl {
+                return Some(val.clone());
+            }
+            map.remove(&key);
+        }
+        None
+    }
+
+    pub fn put(&self, method: &str, args: &[String], val: Value) {
+        if let Ok(mut map) = self.entries.lock() {
+            if map.len() >= self.max_entries {
+                let ttl = self.ttl;
+                map.retain(|_, (ts, _)| ts.elapsed() <= ttl);
+                if map.len() >= self.max_entries {
+                    map.clear();
+                }
+            }
+            map.insert((method.to_string(), args.to_vec()), (Instant::now(), val));
+        }
+    }
+}
+
+/// Live atomic telemetry for native CLI tool use (exposed at `GET /v1/native/telemetry`).
+#[derive(Default)]
+pub struct NativeToolsTelemetry {
+    pub turns_total: AtomicU64,
+    pub runtime_read_hops: AtomicU64,
+    pub parallel_batches: AtomicU64,
+    pub dedup_intercepts: AtomicU64,
+    pub passthrough_returns: AtomicU64,
+    pub prefetch_hits: AtomicU64,
+    pub read_cache_hits: AtomicU64,
+    pub total_hop_latency_ms: AtomicU64,
+}
+
+impl NativeToolsTelemetry {
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "turns_total": self.turns_total.load(Ordering::Relaxed),
+            "runtime_read_hops": self.runtime_read_hops.load(Ordering::Relaxed),
+            "parallel_batches": self.parallel_batches.load(Ordering::Relaxed),
+            "dedup_intercepts": self.dedup_intercepts.load(Ordering::Relaxed),
+            "passthrough_returns": self.passthrough_returns.load(Ordering::Relaxed),
+            "prefetch_hits": self.prefetch_hits.load(Ordering::Relaxed),
+            "read_cache_hits": self.read_cache_hits.load(Ordering::Relaxed),
+            "total_hop_latency_ms": self.total_hop_latency_ms.load(Ordering::Relaxed),
+        })
+    }
+}
+
+/// Attach triggered EBNF grammar metadata for Radiance / vLLM samplers
+/// (activated lazily only after the model emits `<tool_call>` / `<|tool_call>`).
+pub fn attach_triggered_grammar(model: &str, bank: &NativeToolsBank, body: &mut Value) {
+    let Some(ref ebnf) = bank.grammar_ebnf else {
+        return;
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("response_format") || obj.contains_key("guided_grammar") {
+        return;
+    }
+    let trigger = match detect_dialect(model) {
+        ModelToolDialect::Gemma4 => "<|tool_call>",
+        _ => "<tool_call>",
+    };
+    obj.insert(
+        "aimee_native_grammar".into(),
+        json!({
+            "trigger": trigger,
+            "ebnf": ebnf,
+        }),
+    );
+}
+
+/// Execute a batch of `runtime_read` calls concurrently (fan-out) with short-TTL caching.
+pub fn execute_runtime_read_batch(
+    http: &Client,
+    connection: &Config,
+    batch: &[(&ParsedCliCall, &NativeToolCommand)],
+    max_result_tokens: u32,
+    cache: Option<&ReadResultCache>,
+    telemetry: Option<&NativeToolsTelemetry>,
+) -> Vec<Value> {
+    if batch.len() > 1 {
+        if let Some(t) = telemetry {
+            t.parallel_batches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let started = Instant::now();
+    let results = std::thread::scope(|s| {
+        let handles: Vec<_> = batch
+            .iter()
+            .map(|(call, spec)| {
+                s.spawn(move || {
+                    if let Some(c) = cache {
+                        if let Some(hit) = c.get(&spec.method, &call.args) {
+                            if let Some(t) = telemetry {
+                                t.read_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return hit;
+                        }
+                    }
+                    match execute_runtime_read(http, connection, spec, &call.args, max_result_tokens)
+                    {
+                        Ok(v) => {
+                            if let Some(c) = cache {
+                                c.put(&spec.method, &call.args, v.clone());
+                            }
+                            v
+                        }
+                        Err(e) => json!({"error": format!("{e}")}),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| json!({"error": "worker panicked"})))
+            .collect()
+    });
+    if let Some(t) = telemetry {
+        t.total_hop_latency_ms
+            .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    results
+}
+
+/// Convert a non-streaming OpenAI `chat.completion` JSON object into valid
+/// OpenAI SSE `chat.completion.chunk` frames + `data: [DONE]`.
+pub fn completion_to_sse_bytes(resp: &Value) -> Vec<u8> {
+    let id = resp
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("chatcmpl-aimee-native");
+    let model = resp.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let created = resp.get("created").and_then(|v| v.as_u64()).unwrap_or(0);
+    let choice = resp
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first());
+    let msg = choice.and_then(|c| c.get("message"));
+    let finish = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("stop");
+
+    let mut delta = serde_json::Map::new();
+    delta.insert("role".into(), json!("assistant"));
+    if let Some(content) = msg.and_then(|m| m.get("content")).filter(|v| !v.is_null()) {
+        delta.insert("content".into(), content.clone());
+    }
+    if let Some(tcs) = msg.and_then(|m| m.get("tool_calls")).filter(|v| !v.is_null()) {
+        delta.insert("tool_calls".into(), tcs.clone());
+    }
+
+    let chunk1 = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": Value::Object(delta),
+            "finish_reason": Value::Null,
+        }]
+    });
+    let chunk2 = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": finish,
+        }]
+    });
+    let mut out = String::new();
+    out.push_str(&format!("data: {}\n\n", chunk1));
+    out.push_str(&format!("data: {}\n\n", chunk2));
+    out.push_str("data: [DONE]\n\n");
+    out.into_bytes()
 }
 
 /// Execute a server-declared `runtime_read` CLI command against the enrolled
@@ -736,5 +955,59 @@ mod tests {
         };
         assert!(guard.check_and_record(&c1).is_ok());
         assert!(guard.check_and_record(&c1).is_err());
+    }
+
+    #[test]
+    fn batch_hop_ttl_cache_grammar_sse_and_telemetry() {
+        let bank = sample_bank();
+
+        // Batch of 2 calls counts as 1 hop, while dedup catches repeat within batch.
+        let mut guard = HybridLoopGuard::from_policy(&bank.loop_policy);
+        let c1 = ParsedCliCall { id: "1".into(), command: "index span".into(), args: vec!["a.rs".into()] };
+        let c2 = ParsedCliCall { id: "2".into(), command: "index span".into(), args: vec!["b.rs".into()] };
+        assert!(guard.begin_hop().is_ok());
+        assert!(guard.check_dedup(&c1).is_ok());
+        assert!(guard.check_dedup(&c2).is_ok());
+        assert!(guard.check_dedup(&c1).is_err());
+        assert_eq!(guard.hops_used, 1);
+
+        // Short-TTL read cache stores and retrieves hits.
+        let cache = ReadResultCache::new(Duration::from_secs(30), 16);
+        assert!(cache.get("index.span", &["a.rs".into()]).is_none());
+        cache.put("index.span", &["a.rs".into()], json!({"ok": true}));
+        assert_eq!(cache.get("index.span", &["a.rs".into()]), Some(json!({"ok": true})));
+
+        // Triggered grammar attaches model-specific trigger and respects explicit response_format.
+        let mut qbody = json!({"model": "qwen4-35b-a3b"});
+        attach_triggered_grammar("qwen4-35b-a3b", &bank, &mut qbody);
+        assert_eq!(qbody["aimee_native_grammar"]["trigger"], "<tool_call>");
+
+        let mut gbody = json!({"model": "gemma4-12b"});
+        attach_triggered_grammar("gemma4-12b", &bank, &mut gbody);
+        assert_eq!(gbody["aimee_native_grammar"]["trigger"], "<|tool_call>");
+
+        let mut locked = json!({"response_format": {"type": "json_object"}});
+        attach_triggered_grammar("qwen4-35b-a3b", &bank, &mut locked);
+        assert!(locked.get("aimee_native_grammar").is_none());
+
+        // Completion -> SSE frames produce valid chat.completion.chunk + [DONE].
+        let sse = String::from_utf8(completion_to_sse_bytes(&json!({
+            "id": "cmpl-1",
+            "model": "qwen4-35b-a3b",
+            "created": 123,
+            "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]
+        })))
+        .unwrap();
+        assert!(sse.contains("\"chat.completion.chunk\""));
+        assert!(sse.contains("\"content\":\"done\""));
+        assert!(sse.contains("data: [DONE]"));
+
+        // Telemetry snapshot reports atomic counters.
+        let tel = NativeToolsTelemetry::default();
+        tel.turns_total.fetch_add(2, Ordering::Relaxed);
+        tel.parallel_batches.fetch_add(1, Ordering::Relaxed);
+        let snap = tel.snapshot();
+        assert_eq!(snap["turns_total"], 2);
+        assert_eq!(snap["parallel_batches"], 1);
     }
 }

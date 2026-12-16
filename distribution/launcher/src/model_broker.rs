@@ -203,6 +203,8 @@ mod tests {
             instructions: Some("  ## Persona\nEngineer  ".into()),
             tool_bank: None,
             tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
             records,
         };
         let facts = build_prepared_facts(&p);

@@ -361,6 +361,8 @@ mod tests {
             instructions: None,
             tool_bank: None,
             tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
             records: vec![SourceRecord {
                 id: 7,
                 content: "Project codename is ORION-7742.".into(),
