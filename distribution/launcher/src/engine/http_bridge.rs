@@ -14,7 +14,8 @@ use crate::native_tools::{
     ReadResultCache, ToolsFetchRequest, attach_triggered_grammar, check_combined_native_budget,
     completion_to_sse_bytes, detect_dialect, estimate_tokens, execute_runtime_batch,
     execute_runtime_read_batch, extract_cli_calls_from_completion, fetch_native_tools,
-    is_runtime_executable, render_tool_bank_for_model, strip_completed_think,
+    inject_aimee_cli_tool, is_runtime_executable, render_tool_bank_for_model,
+    strip_completed_think,
 };
 use crate::primitive::Primitive;
 use anyhow::{Context, Result};
@@ -438,6 +439,7 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                         });
                     }
                     attach_triggered_grammar(&model, &bank, &mut body);
+                    inject_aimee_cli_tool(&mut body, &bank);
                     active_tools_bank = Some(bank);
                 }
                 Err(e) => {
@@ -580,8 +582,28 @@ fn run_hybrid_cli_loop(
             Err(_) => return respond_completion_or_sse(req, status, bytes, None, as_sse),
         };
 
+        let raw_tool_calls = resp_json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|t| t.as_array())
+            .filter(|a| !a.is_empty())
+            .cloned();
+
         let calls = extract_cli_calls_from_completion(&resp_json);
         if calls.is_empty() {
+            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
+        }
+
+        // Never swallow a mixed structured batch that also includes a client tool (e.g. Bash/Read).
+        if let Some(ref raw_tcs) = raw_tool_calls
+            && raw_tcs.len() != calls.len()
+        {
+            if let Some(t) = telemetry {
+                t.passthrough_returns.fetch_add(1, Ordering::Relaxed);
+            }
             return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
 
@@ -620,10 +642,14 @@ fn run_hybrid_cli_loop(
         };
 
         let mut observations = Vec::with_capacity(calls.len());
+        let mut raw_obs_strings: Vec<String> = Vec::with_capacity(calls.len());
         match guard.begin_hop() {
             Err(redirect) => {
                 let obs_str = serde_json::to_string(&json!({"redirect": redirect}))
                     .unwrap_or_else(|_| "{}".into());
+                for _ in &calls {
+                    raw_obs_strings.push(obs_str.clone());
+                }
                 let wrapped = match dialect {
                     ModelToolDialect::Gemma4 => format!("<|tool_response>{obs_str}<tool_response|>"),
                     _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
@@ -672,6 +698,7 @@ fn run_hybrid_cli_loop(
 
                 for obs in slot_obs.into_iter().flatten() {
                     let obs_str = serde_json::to_string(&obs).unwrap_or_else(|_| "{}".into());
+                    raw_obs_strings.push(obs_str.clone());
                     let wrapped = match dialect {
                         ModelToolDialect::Gemma4 => {
                             format!("<|tool_response>{obs_str}<tool_response|>")
@@ -684,8 +711,26 @@ fn run_hybrid_cli_loop(
         }
 
         if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-            messages.push(json!({"role": "assistant", "content": assistant_clean}));
-            messages.push(json!({"role": "user", "content": observations.join("\n")}));
+            if let Some(raw_tcs) = raw_tool_calls {
+                let mut asst = json!({
+                    "role": "assistant",
+                    "tool_calls": raw_tcs,
+                });
+                if !assistant_clean.trim().is_empty() {
+                    asst["content"] = Value::String(assistant_clean);
+                }
+                messages.push(asst);
+                for (call, obs_str) in calls.iter().zip(raw_obs_strings.iter()) {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": obs_str,
+                    }));
+                }
+            } else {
+                messages.push(json!({"role": "assistant", "content": assistant_clean}));
+                messages.push(json!({"role": "user", "content": observations.join("\n")}));
+            }
         } else {
             return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
