@@ -8,9 +8,9 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs,
-    extract_task_hint as shared_extract_task_hint,
-    format_memory_text as shared_format_memory_text,
+    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs, attach_ephemeral_slot2_tail,
+    compute_static_bank_identity, extract_task_hint as shared_extract_task_hint,
+    format_memory_text as shared_format_memory_text, format_static_bank_text,
 };
 pub use super::{SUPPORTED_MODELS, compute_bank_identity};
 use crate::Config;
@@ -213,6 +213,82 @@ pub fn sync_bank_with_radiance(
     Ok(Some(bank_id))
 }
 
+/// Prepare/reuse ONLY the static Slot 0 + Slot 1 bank (`compute_static_bank_identity`)
+/// on Radiance so dynamic Slot 2 memory changes never churn `native_bank_id` or
+/// bust the conversation's prefix KV/GDN cache.
+pub fn sync_static_bank_with_radiance(
+    http: &Client,
+    radiance_url: &str,
+    state: &Mutex<BankState>,
+    model: &str,
+    primitive: &Primitive,
+) -> Result<Option<String>> {
+    let Some((bank_id, revision)) = compute_static_bank_identity(model, primitive) else {
+        return Ok(None);
+    };
+    let text = format_static_bank_text(primitive);
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let base = radiance_url.trim_end_matches('/');
+    let already_warm = state.lock().unwrap().contains(model, &bank_id);
+    if already_warm {
+        let still_present = http
+            .get(format!("{base}/v1/native/banks"))
+            .query(&[("model", model)])
+            .send()
+            .ok()
+            .and_then(|r| r.json::<Value>().ok())
+            .and_then(|v| {
+                v.get("banks")?
+                    .as_array()?
+                    .iter()
+                    .find(|b| b.get("id").and_then(|id| id.as_str()) == Some(bank_id.as_str()))
+                    .map(|_| true)
+            })
+            .unwrap_or(false);
+        if still_present {
+            state.lock().unwrap().touch(model, &bank_id);
+            return Ok(Some(bank_id));
+        }
+        state.lock().unwrap().remove(model, &bank_id);
+    }
+
+    let pin_qsa = model.to_ascii_lowercase().contains("qwen4");
+    let bank_payload = json!({
+        "model": model,
+        "id": bank_id,
+        "revision": revision,
+        "text": text,
+        "pin_qsa": pin_qsa,
+    });
+    let resp = http
+        .post(format!("{base}/v1/native/banks"))
+        .json(&bank_payload)
+        .send()
+        .context("failed to reach Radiance /v1/native/banks")?;
+    ensure!(
+        resp.status().is_success(),
+        "Radiance /v1/native/banks failed: HTTP {}",
+        resp.status()
+    );
+    eprintln!(
+        "Aimee Native (Radiance): prepared static slot0+1 bank {} (model={}, bytes={})",
+        bank_id,
+        model,
+        text.len()
+    );
+
+    let evicted = state.lock().unwrap().record_and_evict(model, bank_id.clone());
+    for old_id in evicted {
+        let _ = http
+            .post(format!("{base}/v1/native/banks/delete"))
+            .json(&json!({"model": model, "id": old_id}))
+            .send();
+    }
+    Ok(Some(bank_id))
+}
+
 struct RadianceBridgeBackend {
     opts: RadianceServeOptions,
     state: Mutex<BankState>,
@@ -238,7 +314,7 @@ impl BridgeBackend for RadianceBridgeBackend {
         primitive: &Primitive,
         body: &mut Value,
     ) -> Result<()> {
-        if let Some(bank_id) = sync_bank_with_radiance(
+        if let Some(bank_id) = sync_static_bank_with_radiance(
             http,
             self.opts.radiance_url.trim_end_matches('/'),
             &self.state,
@@ -248,6 +324,7 @@ impl BridgeBackend for RadianceBridgeBackend {
         {
             obj.insert("native_bank_id".to_string(), Value::String(bank_id));
         }
+        attach_ephemeral_slot2_tail(body, primitive);
         Ok(())
     }
 }
@@ -604,5 +681,68 @@ mod tests {
         let st = mock.lock().unwrap();
         assert_eq!(st.prepares.len(), 1);
         assert_eq!(st.banks, vec![id1]);
+    }
+
+    #[test]
+    fn static_slot0_slot1_bank_stays_warm_while_slot2_attaches_ephemerally_at_tail() {
+        let mut p1 = sample_primitive("1");
+        p1.instructions = Some("<aimee-persona>Engineer</aimee-persona>".into());
+        p1.tool_bank = Some("# Aimee Native CLI Tool\n- index find".into());
+        p1.tool_bank_digest = Some("sha256:tools-v1".into());
+
+        let mut p2 = sample_primitive("2");
+        p2.instructions = p1.instructions.clone();
+        p2.tool_bank = p1.tool_bank.clone();
+        p2.tool_bank_digest = p1.tool_bank_digest.clone();
+        p2.records[0].content = "Completely different turn-2 memory fact".into();
+
+        // Static Slot 0+1 bank identity ignores Slot 2 record changes.
+        let (sid1, _) = compute_static_bank_identity("qwen4-unbound-iq6r", &p1).unwrap();
+        let (sid2, _) = compute_static_bank_identity("qwen4-unbound-iq6r", &p2).unwrap();
+        assert_eq!(sid1, sid2);
+        assert!(sid1.starts_with("aimee-static-"));
+
+        // Radiance prepares the static Slot 0+1 bank only once across turns with different Slot 2.
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::with_capacity(4));
+        let b1 = sync_static_bank_with_radiance(&http, &url, &state, "qwen4-unbound-iq6r", &p1)
+            .unwrap()
+            .unwrap();
+        let b2 = sync_static_bank_with_radiance(&http, &url, &state, "qwen4-unbound-iq6r", &p2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b1, sid1);
+        assert_eq!(b2, sid1);
+        assert_eq!(mock.lock().unwrap().prepares.len(), 1);
+
+        // Ephemeral Slot 2 attaches at the tail of the current turn without mutating prior turns.
+        let mut turn1 = json!({
+            "model": "qwen4-unbound-iq6r",
+            "messages": [
+                {"role": "user", "content": "first question"}
+            ]
+        });
+        attach_ephemeral_slot2_tail(&mut turn1, &p1);
+        let t1_user = turn1["messages"][0]["content"].as_str().unwrap();
+        assert!(t1_user.starts_with("first question"));
+        assert!(t1_user.contains("<aimee-memory>"));
+        assert!(t1_user.contains(p1.records[0].content.as_str()));
+
+        let mut turn2 = json!({
+            "model": "qwen4-unbound-iq6r",
+            "messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer"},
+                {"role": "user", "content": "second question"}
+            ]
+        });
+        attach_ephemeral_slot2_tail(&mut turn2, &p2);
+        assert_eq!(turn2["messages"][0]["content"], "first question");
+        assert_eq!(turn2["messages"][1]["content"], "first answer");
+        let t2_user = turn2["messages"][2]["content"].as_str().unwrap();
+        assert!(t2_user.starts_with("second question"));
+        assert!(t2_user.contains("Completely different turn-2 memory fact"));
+        assert!(!t2_user.contains(p1.records[0].content.as_str()));
     }
 }

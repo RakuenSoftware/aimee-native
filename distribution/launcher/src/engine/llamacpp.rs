@@ -9,8 +9,8 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, LlamaCppArgs, MemoryPolicy, ModelBankLru, compute_bank_identity,
-    format_memory_text,
+    InferenceEngine, LlamaCppArgs, MemoryPolicy, ModelBankLru, attach_ephemeral_slot2_tail,
+    compute_bank_identity, format_memory_text,
 };
 use crate::Config;
 use crate::primitive::Primitive;
@@ -317,6 +317,15 @@ impl BridgeBackend for LlamaCppBridgeBackend {
         primitive: &Primitive,
         body: &mut Value,
     ) -> Result<()> {
+        let static_only = Primitive {
+            schema: primitive.schema,
+            instructions: primitive.instructions.clone(),
+            tool_bank: primitive.tool_bank.clone(),
+            tool_bank_digest: primitive.tool_bank_digest.clone(),
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
+            records: Vec::new(),
+        };
         if let Some((_bank_id, bank_prefix)) = sync_bank_with_llamacpp(
             http,
             self.opts.llamacpp_url.trim_end_matches('/'),
@@ -324,10 +333,11 @@ impl BridgeBackend for LlamaCppBridgeBackend {
             self.opts.slot_save_dir.as_deref(),
             &self.state,
             model,
-            primitive,
+            &static_only,
         )? {
             attach_bank_to_request(body, &bank_prefix, self.opts.slot_id);
         }
+        attach_ephemeral_slot2_tail(body, primitive);
         Ok(())
     }
 }

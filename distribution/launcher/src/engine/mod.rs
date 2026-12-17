@@ -569,6 +569,52 @@ pub fn format_memory_text(primitive: &Primitive) -> String {
     }
 }
 
+/// Attach dynamic Slot 2 (recalled memories + prefetch context) as an ephemeral
+/// tail block on the current in-flight request only.
+///
+/// Keeping Slot 0 + Slot 1 immutable at the front of the conversation and
+/// placing Slot 2 at the tail right after the current user/tool turn ensures
+/// that changing Slot 2 between turns never busts the cached prefix for
+/// `[Slot 0+1 + Turns 1..N-1 + User N]`, and Slot 2 is never persisted into
+/// future turns.
+pub fn attach_ephemeral_slot2_tail(body: &mut Value, primitive: &Primitive) {
+    let slot2 = format_dynamic_memory_text(primitive);
+    if slot2.is_empty() {
+        return;
+    }
+    let block = format!("<aimee-memory>\n{slot2}\n</aimee-memory>");
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        if let Some(last) = msgs.last_mut() {
+            let role = last.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "user" || role == "tool" {
+                match last.get_mut("content") {
+                    Some(Value::String(s)) => {
+                        if !s.is_empty() {
+                            s.push_str("\n\n");
+                        }
+                        s.push_str(&block);
+                        return;
+                    }
+                    Some(Value::Array(parts)) => {
+                        parts.push(serde_json::json!({"type": "text", "text": block}));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        msgs.push(serde_json::json!({"role": "user", "content": block}));
+        return;
+    }
+    if let Some(prompt) = body.get("prompt").and_then(Value::as_str).map(str::to_string) {
+        body["prompt"] = Value::String(if prompt.is_empty() {
+            block
+        } else {
+            format!("{prompt}\n\n{block}")
+        });
+    }
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
