@@ -75,13 +75,22 @@ fn is_short_utility_request(body: &Value) -> bool {
 }
 
 /// Extract `(project, cwd)` from explicit system/user working-directory markers
-/// (such as Claude Code's `Primary working directory: /path/to/<project>` line)
-/// when no explicit `X-Aimee-Project` / `X-Aimee-Cwd` header was provided.
+/// (such as Claude Code's `- Primary working directory: /path/to/<project>` or
+/// OpenCode's `Working directory: /path/to/<project>` lines) when no explicit
+/// `X-Aimee-Project` / `X-Aimee-Cwd` header was provided.
 fn extract_project_hint(body: &Value) -> (Option<String>, Option<String>) {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return (None, None);
     };
-    const PREFIXES: &[&str] = &["Primary working directory:", "Working directory:"];
+    const PREFIXES: &[&str] = &[
+        "primary working directory:",
+        "current working directory:",
+        "working directory:",
+        "project directory:",
+        "project root:",
+        "active workspace:",
+        "workspace:",
+    ];
     for msg in messages {
         let texts: Vec<&str> = match msg.get("content") {
             Some(Value::String(s)) => vec![s.as_str()],
@@ -93,12 +102,24 @@ fn extract_project_hint(body: &Value) -> (Option<String>, Option<String>) {
         };
         for text in texts {
             for line in text.lines() {
-                let trimmed = line.trim();
+                let trimmed = line
+                    .trim()
+                    .trim_start_matches(['-', '*', '•', '>'])
+                    .trim();
+                let lower = trimmed.to_ascii_lowercase();
                 for prefix in PREFIXES {
-                    if let Some(rest) = trimmed.strip_prefix(prefix) {
-                        let raw_path = rest.trim().trim_end_matches('/');
+                    if lower.starts_with(prefix) {
+                        let raw_path = trimmed[prefix.len()..]
+                            .trim()
+                            .trim_matches(['`', '"', '\''])
+                            .trim_end_matches('/');
                         if !raw_path.is_empty() && raw_path.len() <= 512 {
-                            let base = raw_path
+                            let repo_path = raw_path
+                                .split("/.aimee/worktrees/")
+                                .next()
+                                .unwrap_or(raw_path)
+                                .trim_end_matches('/');
+                            let base = repo_path
                                 .rsplit(['/', '\\'])
                                 .next()
                                 .unwrap_or("")
@@ -894,6 +915,18 @@ mod tests {
         }));
         assert_eq!(proj.as_deref(), Some("wildside"));
         assert_eq!(cwd.as_deref(), Some("/home/virant/dev/wildside"));
+
+        let (wt_proj, wt_cwd) = extract_project_hint(&json!({
+            "messages": [
+                {"role": "system", "content": "Environment:\n - Primary working directory: `/home/virant/dev/aimee/.aimee/worktrees/abc123/main`\nPlatform: linux"},
+                {"role": "user", "content": "fix bug"}
+            ]
+        }));
+        assert_eq!(wt_proj.as_deref(), Some("aimee"));
+        assert_eq!(
+            wt_cwd.as_deref(),
+            Some("/home/virant/dev/aimee/.aimee/worktrees/abc123/main")
+        );
 
         let (none_proj, none_cwd) = extract_project_hint(&json!({
             "messages": [{"role": "user", "content": "hello"}]
