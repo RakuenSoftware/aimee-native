@@ -13,19 +13,61 @@ use crate::native_tools::{
     HybridLoopGuard, ModelToolDialect, NativeToolsBank, NativeToolsTelemetry, ParsedCliCall,
     ReadResultCache, ToolsFetchRequest, attach_triggered_grammar, check_combined_native_budget,
     completion_to_sse_bytes, detect_dialect, estimate_tokens, execute_runtime_batch,
-    execute_runtime_read_batch, extract_cli_calls_from_completion, fetch_native_tools,
-    inject_aimee_cli_tool, is_runtime_executable, render_tool_bank_for_model,
-    strip_completed_think,
+    extract_cli_calls_from_completion, fetch_native_tools, inject_aimee_cli_tool,
+    is_runtime_executable, render_tool_bank_for_model, strip_completed_think,
 };
 use crate::primitive::Primitive;
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+/// In-memory cache of the last successfully fetched static Slot 0 (persona/role
+/// instructions) and Slot 1 (`NativeToolsBank`) so transient `/v1/native/primitive`
+/// or `/v1/native/tools` outages never drop or mutate `native_bank_id` mid-session
+/// and bust the upstream engine's KV prefix cache.
+type Slot0Key = (Option<String>, Option<String>);
+
+#[derive(Default)]
+struct StaticBankFallbackCache {
+    slot0: Mutex<HashMap<Slot0Key, String>>,
+    tools: Mutex<Option<NativeToolsBank>>,
+}
+
+impl StaticBankFallbackCache {
+    fn remember_slot0(&self, persona: Option<&str>, role: Option<&str>, instructions: &str) {
+        if instructions.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.slot0.lock() {
+            map.insert(
+                (persona.map(str::to_string), role.map(str::to_string)),
+                instructions.to_string(),
+            );
+        }
+    }
+
+    fn get_slot0(&self, persona: Option<&str>, role: Option<&str>) -> Option<String> {
+        let map = self.slot0.lock().ok()?;
+        map.get(&(persona.map(str::to_string), role.map(str::to_string)))
+            .cloned()
+    }
+
+    fn remember_tools(&self, bank: &NativeToolsBank) {
+        if let Ok(mut guard) = self.tools.lock() {
+            *guard = Some(bank.clone());
+        }
+    }
+
+    fn get_tools(&self) -> Option<NativeToolsBank> {
+        self.tools.lock().ok().and_then(|g| g.clone())
+    }
+}
 
 /// Engine-specific hook plugged into the shared OpenAI HTTP bridge.
 pub trait BridgeBackend: Send + Sync + 'static {
@@ -165,6 +207,7 @@ pub fn serve_bridge<B: BridgeBackend>(
     let backend = Arc::new(backend);
     let read_cache = Arc::new(ReadResultCache::new(Duration::from_secs(15), 128));
     let telemetry = Arc::new(NativeToolsTelemetry::default());
+    let static_cache = Arc::new(StaticBankFallbackCache::default());
 
     eprintln!(
         "Aimee Native ({}): listening on http://{} -> {} (store={})",
@@ -181,6 +224,7 @@ pub fn serve_bridge<B: BridgeBackend>(
         let backend = backend.clone();
         let read_cache = read_cache.clone();
         let telemetry = telemetry.clone();
+        let static_cache = static_cache.clone();
         std::thread::spawn(move || {
             if let Err(e) = handle_bridge_request_with_state(
                 request,
@@ -190,6 +234,7 @@ pub fn serve_bridge<B: BridgeBackend>(
                 backend.as_ref(),
                 Some(&read_cache),
                 Some(&telemetry),
+                Some(&static_cache),
             ) {
                 eprintln!("Aimee Native ({}) error: {e:#}", backend.display_name());
             }
@@ -206,9 +251,10 @@ pub fn handle_bridge_request<B: BridgeBackend>(
     policy: &MemoryPolicy,
     backend: &B,
 ) -> Result<()> {
-    handle_bridge_request_with_state(req, http, conn, policy, backend, None, None)
+    handle_bridge_request_with_state(req, http, conn, policy, backend, None, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_bridge_request_with_state<B: BridgeBackend>(
     mut req: tiny_http::Request,
     http: &Client,
@@ -217,6 +263,7 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
     backend: &B,
     read_cache: Option<&ReadResultCache>,
     telemetry: Option<&NativeToolsTelemetry>,
+    static_cache: Option<&StaticBankFallbackCache>,
 ) -> Result<()> {
     let base = backend.upstream_url().trim_end_matches('/');
     let path = req.url().to_string();
@@ -345,12 +392,31 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             None
         } else {
             match fetch_effective_memory(http, conn, policy, &ctx, None) {
-                Ok(p) => Some(p),
+                Ok(mut p) => {
+                    if let Some(sc) = static_cache {
+                        if let Some(instr) = p.instructions.as_deref() {
+                            sc.remember_slot0(ctx.persona, ctx.role, instr);
+                        } else if let Some(cached) = sc.get_slot0(ctx.persona, ctx.role) {
+                            p.instructions = Some(cached);
+                        }
+                    }
+                    Some(p)
+                }
                 Err(e) => {
+                    let cached_slot0 =
+                        static_cache.and_then(|sc| sc.get_slot0(ctx.persona, ctx.role));
                     eprintln!(
-                        "aimee-native: memory authority unavailable; continuing without memory injection ({e})"
+                        "aimee-native: memory authority unavailable; continuing without Slot 2 recall ({e})"
                     );
-                    None
+                    cached_slot0.map(|instr| Primitive {
+                        schema: 1,
+                        instructions: Some(instr),
+                        tool_bank: None,
+                        tool_bank_digest: None,
+                        prefetch_hints: Vec::new(),
+                        prefetch_context: None,
+                        records: Vec::new(),
+                    })
                 }
             }
         };
@@ -361,8 +427,21 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 native_budget_tokens: req_native_budget,
                 ..ToolsFetchRequest::default()
             };
-            match fetch_native_tools(http, conn, &tools_req) {
+            let fetched_bank = match fetch_native_tools(http, conn, &tools_req) {
                 Ok(bank) => {
+                    if let Some(sc) = static_cache {
+                        sc.remember_tools(&bank);
+                    }
+                    Some(bank)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "aimee-native: native tools authority unavailable; checking cached static bank ({e})"
+                    );
+                    static_cache.and_then(StaticBankFallbackCache::get_tools)
+                }
+            };
+            if let Some(bank) = fetched_bank {
                     // Resolve up to 2 speculative prefetch hints into Slot 2 (bounded + cached).
                     if let Some(ref mut p) = primitive
                         && !p.prefetch_hints.is_empty()
@@ -388,13 +467,16 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                                 }
                         }
                         if !pf_batch.is_empty() {
-                            let pf_res = execute_runtime_read_batch(
+                            let pf_res = execute_runtime_batch(
                                 http,
                                 conn,
                                 &pf_batch,
                                 512,
                                 read_cache,
                                 telemetry,
+                                ctx.project,
+                                ctx.workspace,
+                                ctx.cwd,
                             );
                             let mut lines = Vec::new();
                             for ((call, _), val) in pf_batch.iter().zip(pf_res.iter()) {
@@ -462,12 +544,6 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                     attach_triggered_grammar(&model, &bank, &mut body);
                     inject_aimee_cli_tool(&mut body, &bank);
                     active_tools_bank = Some(bank);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "aimee-native: native tools authority unavailable; continuing without native tools ({e})"
-                    );
-                }
             }
         }
 
