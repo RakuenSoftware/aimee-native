@@ -699,6 +699,69 @@ pub fn is_runtime_executable(spec: &NativeToolCommand) -> bool {
     spec.execution == "runtime_read" || spec.method == "memory.store"
 }
 
+/// Inject a first-class `aimee_cli` function tool into `body["tools"]` when the
+/// client provides its own OpenAI `tools` array (e.g., Claude Code / OpenCode)
+/// and does not already declare `aimee_cli`.
+///
+/// Only in-runtime executable (`[R]` + `[W]`) commands from `bank` are advertised
+/// so 100% of calls are intercepted and resolved mid-turn inside `aimee-native`
+/// without leaking an unknown tool name back to the client harness.
+pub fn inject_aimee_cli_tool(body: &mut Value, bank: &NativeToolsBank) {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if tools.is_empty() {
+        return;
+    }
+    let already_present = tools.iter().any(|t| {
+        t.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            == Some("aimee_cli")
+            || t.get("name").and_then(Value::as_str) == Some("aimee_cli")
+    });
+    if already_present {
+        return;
+    }
+    let runtime_cmds: Vec<String> = bank
+        .commands
+        .iter()
+        .filter(|c| is_runtime_executable(c))
+        .map(|c| c.cmd.strip_prefix("aimee ").unwrap_or(&c.cmd).to_string())
+        .collect();
+    if runtime_cmds.is_empty() {
+        return;
+    }
+    let desc = format!(
+        "Fast in-runtime Aimee CLI for code intelligence and memory (~10ms, no shell overhead). \
+         Prefer this INSTEAD of Bash for these commands: {}.",
+        runtime_cmds.join(", ")
+    );
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "aimee_cli",
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Subcommand without leading `aimee`, e.g. `memory search`, `memory store`, `index find`, `index hybrid`, `index span`.",
+                        "enum": runtime_cmds,
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Positional arguments and optional flags for the command."
+                    }
+                },
+                "required": ["command"]
+            }
+        }
+    }));
+}
+
 /// Attach triggered EBNF grammar metadata for Radiance / vLLM samplers
 /// (activated lazily only after the model emits `<tool_call>` / `<|tool_call>`).
 pub fn attach_triggered_grammar(model: &str, bank: &NativeToolsBank, body: &mut Value) {
@@ -1328,5 +1391,26 @@ mod tests {
         assert_eq!(gcalls.len(), 1);
         assert_eq!(gcalls[0].command, "memory search");
         assert_eq!(gcalls[0].args, vec!["saga"]);
+
+        // Injecting `aimee_cli` into a client `tools` array exposes only in-runtime [R]/[W]
+        // commands (never passthrough `git`), is idempotent, and skips when no `tools` array exists.
+        let mut req_with_tools = json!({
+            "model": "qwen4-unbound-iq6r",
+            "tools": [{"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}]
+        });
+        inject_aimee_cli_tool(&mut req_with_tools, &bank);
+        inject_aimee_cli_tool(&mut req_with_tools, &bank); // idempotent
+        let tools_arr = req_with_tools["tools"].as_array().unwrap();
+        assert_eq!(tools_arr.len(), 2);
+        assert_eq!(tools_arr[1]["function"]["name"], "aimee_cli");
+        let enum_vals: Vec<&str> = tools_arr[1]["function"]["parameters"]["properties"]["command"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(enum_vals.contains(&"memory store"));
+        assert!(enum_vals.contains(&"index span"));
+        assert!(!enum_vals.contains(&"git"));
     }
 }
