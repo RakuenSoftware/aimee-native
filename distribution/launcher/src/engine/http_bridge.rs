@@ -559,6 +559,9 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             ))?;
             return Ok(());
         }
+        if std::env::var_os("AIMEE_NATIVE_DEBUG_PREFIX").is_some() {
+            log_prefix_fingerprint(&body);
+        }
 
         let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
         if let Some(ref bank) = active_tools_bank {
@@ -895,6 +898,47 @@ fn strip_volatile_system_headers(body: &mut Value) {
             _ => true,
         }
     });
+}
+
+fn log_prefix_fingerprint(body: &Value) {
+    use sha2::{Digest, Sha256};
+    let short_hash = |s: &str| {
+        let h = Sha256::digest(s.as_bytes());
+        format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
+    };
+    let bank = body
+        .get("native_bank_id")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let tools_json = body
+        .get("tools")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let tools_n = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut parts = Vec::new();
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        parts.push(format!("msgs={}", msgs.len()));
+        for (i, m) in msgs.iter().take(4).enumerate() {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
+            let c = m.get("content").map(Value::to_string).unwrap_or_default();
+            let preview: String = c.chars().take(60).collect();
+            parts.push(format!(
+                "m{i}({role},len={},h={},p={:?})",
+                c.len(),
+                short_hash(&c),
+                preview
+            ));
+        }
+    }
+    eprintln!(
+        "aimee-native: prefix bank={bank} tools={tools_n}/{} {}",
+        short_hash(&tools_json),
+        parts.join(" ")
+    );
 }
 
 #[cfg(test)]
