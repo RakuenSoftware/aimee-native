@@ -369,6 +369,7 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             return Ok(());
         }
 
+        strip_volatile_system_headers(&mut body);
         let skip_injection = is_short_utility_request(&body);
         let task_hint = extract_task_hint(&body);
         if req_project.is_none() || req_cwd.is_none() {
@@ -442,8 +443,10 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 }
             };
             if let Some(bank) = fetched_bank {
-                    // Resolve up to 2 speculative prefetch hints into Slot 2 (bounded + cached).
-                    if let Some(ref mut p) = primitive
+                    // Resolve up to 2 speculative prefetch hints into Slot 2 (bounded + cached),
+                    // only when we have project/workspace/cwd context so index.* doesn't 502.
+                    if (ctx.project.is_some() || ctx.workspace.is_some() || ctx.cwd.is_some())
+                        && let Some(ref mut p) = primitive
                         && !p.prefetch_hints.is_empty()
                     {
                         let mut pf_calls: Vec<ParsedCliCall> = Vec::new();
@@ -555,6 +558,9 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 &format!("{} native-bank prepare failed: {e}", backend.display_name()),
             ))?;
             return Ok(());
+        }
+        if std::env::var_os("AIMEE_NATIVE_DEBUG_PREFIX").is_some() {
+            log_prefix_fingerprint(&body);
         }
 
         let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -834,6 +840,107 @@ fn run_hybrid_cli_loop(
     }
 }
 
+/// Strip volatile per-request billing headers (such as Claude Code's
+/// `x-anthropic-billing-header: ... cch=<per-request-hash>;`) from system
+/// messages before forwarding to an OpenAI-compatible engine. Leaving a
+/// per-request hash at token 0 of the system prompt busts the upstream KV
+/// prefix cache to `cache 0` (or only the static bank size) on every turn.
+fn strip_volatile_system_headers(body: &mut Value) {
+    let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let is_billing_line = |line: &str| {
+        line.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("x-anthropic-billing-header:")
+    };
+    msgs.retain_mut(|msg| {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "system" && role != "developer" {
+            return true;
+        }
+        match msg.get_mut("content") {
+            Some(Value::String(s)) => {
+                if !s.lines().any(is_billing_line) {
+                    return true;
+                }
+                let kept: Vec<&str> = s.lines().filter(|l| !is_billing_line(l)).collect();
+                let cleaned = kept.join("\n");
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                *s = trimmed.to_string();
+                true
+            }
+            Some(Value::Array(parts)) => {
+                parts.retain_mut(|part| {
+                    if part.get("type").and_then(Value::as_str) != Some("text") {
+                        return true;
+                    }
+                    let Some(Value::String(s)) = part.get_mut("text") else {
+                        return true;
+                    };
+                    if !s.lines().any(is_billing_line) {
+                        return true;
+                    }
+                    let kept: Vec<&str> = s.lines().filter(|l| !is_billing_line(l)).collect();
+                    let cleaned = kept.join("\n");
+                    let trimmed = cleaned.trim();
+                    if trimmed.is_empty() {
+                        return false;
+                    }
+                    *s = trimmed.to_string();
+                    true
+                });
+                !parts.is_empty()
+            }
+            _ => true,
+        }
+    });
+}
+
+fn log_prefix_fingerprint(body: &Value) {
+    use sha2::{Digest, Sha256};
+    let short_hash = |s: &str| {
+        let h = Sha256::digest(s.as_bytes());
+        format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
+    };
+    let bank = body
+        .get("native_bank_id")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let tools_json = body
+        .get("tools")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let tools_n = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut parts = Vec::new();
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        parts.push(format!("msgs={}", msgs.len()));
+        for (i, m) in msgs.iter().take(4).enumerate() {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
+            let c = m.get("content").map(Value::to_string).unwrap_or_default();
+            let preview: String = c.chars().take(60).collect();
+            parts.push(format!(
+                "m{i}({role},len={},h={},p={:?})",
+                c.len(),
+                short_hash(&c),
+                preview
+            ));
+        }
+    }
+    eprintln!(
+        "aimee-native: prefix bank={bank} tools={tools_n}/{} {}",
+        short_hash(&tools_json),
+        parts.join(" ")
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1116,23 @@ mod tests {
         }));
         assert!(none_proj.is_none());
         assert!(none_cwd.is_none());
+    }
+
+    #[test]
+    fn strip_volatile_system_headers_removes_anthropic_billing_header() {
+        let mut body = json!({
+            "messages": [
+                {"role": "system", "content": "x-anthropic-billing-header: cc_version=2.1.1; cc_entrypoint=cli; cch=abc12;"},
+                {"role": "system", "content": "x-anthropic-billing-header: cch=def34;\nYou are an engineer."},
+                {"role": "user", "content": "x-anthropic-billing-header: keep user text"}
+            ]
+        });
+        strip_volatile_system_headers(&mut body);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "You are an engineer.");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "x-anthropic-billing-header: keep user text");
     }
 }
