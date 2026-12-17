@@ -464,15 +464,23 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
     let mut calls = Vec::new();
 
     // 1. Qwen4 / Qwen3.8 `<tool_call>...</tool_call>` blocks (XML or Hermes JSON).
+    // OpenAI-compatible stop sequences strip the closing `</tool_call>` token, so
+    // also accept a complete `</function>` block or complete trailing Hermes JSON.
     let mut rest = content;
     let mut seq = 0usize;
     while let Some(start) = rest.find("<tool_call>") {
         let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
+        let (block, next_rest) = if let Some(end) = after.find("</tool_call>") {
+            (after[..end].trim(), &after[end + "</tool_call>".len()..])
+        } else if let Some(fn_end) = after.find("</function>") {
+            let cut = fn_end + "</function>".len();
+            (after[..cut].trim(), &after[cut..])
+        } else if after.trim().starts_with('{') && after.trim().ends_with('}') {
+            (after.trim(), "")
+        } else {
             break;
         };
-        let block = after[..end].trim();
-        rest = &after[end + "</tool_call>".len()..];
+        rest = next_rest;
 
         if block.contains("<function=aimee_cli>") {
             let cmd = extract_xml_param(block, "command");
@@ -504,15 +512,19 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
                     }
     }
 
-    // 2. Gemma4 `<|tool_call>call:aimee_cli{command:"...",args:[...]}<tool_call|>` blocks.
+    // 2. Gemma4 `<|tool_call>call:aimee_cli{command:"...",args:[...]}<tool_call|>` blocks
+    // (also tolerating a stop-token-stripped trailing `<tool_call|>`).
     let mut grest = content;
     while let Some(start) = grest.find("<|tool_call>call:aimee_cli{") {
         let after = &grest[start + "<|tool_call>call:aimee_cli{".len()..];
-        let Some(end) = after.find("}<tool_call|>") else {
+        let (inner, next_grest) = if let Some(end) = after.find("}<tool_call|>") {
+            (after[..end].trim(), &after[end + "}<tool_call|>".len()..])
+        } else if let Some(end) = after.find('}') {
+            (after[..end].trim(), &after[end + 1..])
+        } else {
             break;
         };
-        let inner = after[..end].trim();
-        grest = &after[end + "}<tool_call|>".len()..];
+        grest = next_grest;
 
         let jsonish = format!(
             "{{{}}}",
@@ -1302,5 +1314,19 @@ mod tests {
 
         // Missing content fails closed.
         assert!(build_memory_store_payload(&["only_key".into()], None, None, None).is_err());
+
+        // Stop-token-stripped Qwen4 (`</tool_call>` removed) and Gemma4 (`<tool_call|>` removed)
+        // tool calls still parse cleanly for in-runtime execution.
+        let qwen_stopped = "<tool_call>\n<function=aimee_cli>\n<parameter=command>\nmemory search</parameter>\n<parameter=args>[\"earthbound\"]</parameter>\n</function>";
+        let qcalls = parse_raw_native_cli_calls(qwen_stopped);
+        assert_eq!(qcalls.len(), 1);
+        assert_eq!(qcalls[0].command, "memory search");
+        assert_eq!(qcalls[0].args, vec!["earthbound"]);
+
+        let gemma_stopped = "<|tool_call>call:aimee_cli{command:\"memory search\",args:[\"saga\"]}";
+        let gcalls = parse_raw_native_cli_calls(gemma_stopped);
+        assert_eq!(gcalls.len(), 1);
+        assert_eq!(gcalls[0].command, "memory search");
+        assert_eq!(gcalls[0].args, vec!["saga"]);
     }
 }
