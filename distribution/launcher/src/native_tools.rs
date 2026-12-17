@@ -835,10 +835,22 @@ pub fn execute_runtime_batch(
                             }
                             return hit;
                         }
-                    match execute_runtime_read(http, connection, spec, &call.args, max_result_tokens)
-                    {
+                    match execute_runtime_read(
+                        http,
+                        connection,
+                        spec,
+                        &call.args,
+                        max_result_tokens,
+                        project,
+                        workspace,
+                        cwd,
+                    ) {
                         Ok(v) => {
-                            if let Some(c) = cache {
+                            let is_err = v.get("error").is_some()
+                                || v.get("status").and_then(|s| s.as_str()) == Some("error");
+                            if !is_err
+                                && let Some(c) = cache
+                            {
                                 c.put(&spec.method, &call.args, v.clone());
                             }
                             v
@@ -1098,12 +1110,16 @@ pub fn execute_memory_store(
 /// Execute a server-declared `runtime_read` CLI command against the enrolled
 /// Aimee server via `POST /v1/commands/<method>` with `{"for_model": true}`.
 /// Aimee re-authorizes every call independently.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_runtime_read(
     http: &Client,
     connection: &Config,
     cmd_spec: &NativeToolCommand,
     args: &[String],
     max_result_tokens: u32,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    cwd: Option<&str>,
 ) -> Result<Value> {
     ensure!(
         cmd_spec.execution == "runtime_read",
@@ -1117,6 +1133,15 @@ pub fn execute_runtime_read(
     });
     if let Some(first) = args.first() {
         payload["query"] = Value::String(first.clone());
+    }
+    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["project"] = Value::String(p.to_string());
+    }
+    if let Some(w) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["workspace"] = Value::String(w.to_string());
+    }
+    if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["cwd"] = Value::String(c.to_string());
     }
 
     let (client, token) = if connection.thinclient_home.is_some() {
