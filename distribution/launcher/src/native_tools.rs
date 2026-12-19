@@ -90,6 +90,8 @@ impl Default for LoopPolicy {
         stop_tokens.insert("qwen4".into(), "</tool_call>".into());
         stop_tokens.insert("qwen3_8".into(), "</tool_call>".into());
         stop_tokens.insert("gemma4".into(), "<tool_call|>".into());
+        stop_tokens.insert("muse_glimmer".into(), "</atem:function_calls>".into());
+        stop_tokens.insert("nemochonk".into(), "</s>".into());
         Self {
             native_bank_budget_tokens: DEFAULT_NATIVE_BUDGET_TOKENS,
             max_hops: DEFAULT_MAX_HOPS,
@@ -293,6 +295,8 @@ pub fn compose_three_slot_native_text(
 pub enum ModelToolDialect {
     QwenXml,
     Gemma4,
+    MuseAtem,
+    MistralTekken,
     GenericJson,
 }
 
@@ -300,6 +304,10 @@ pub fn detect_dialect(model: &str) -> ModelToolDialect {
     let m = model.to_ascii_lowercase();
     if m.contains("gemma4") || m.contains("gemma-4") || m.contains("gemma") {
         ModelToolDialect::Gemma4
+    } else if m.contains("muse") || m.contains("glimmer") || m.contains("atem") {
+        ModelToolDialect::MuseAtem
+    } else if m.contains("nemochonk") || m.contains("mistral") || m.contains("tekken") {
+        ModelToolDialect::MistralTekken
     } else if m.contains("qwen") {
         ModelToolDialect::QwenXml
     } else {
@@ -308,7 +316,8 @@ pub fn detect_dialect(model: &str) -> ModelToolDialect {
 }
 
 /// Render Slot 1 (Native CLI Tool Bank) in the optimal native tool-calling
-/// dialect for the selected model family (`qwen4`/`qwen3-8`, `gemma4`, or generic).
+/// dialect for the selected model family (`qwen4`/`qwen3-8`, `gemma4`,
+/// `muse-glimmer-1.5` ATEM, `nemochonk`/Mistral Tekken v15, or generic).
 pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String {
     let dialect = detect_dialect(model);
     let mut out = String::new();
@@ -330,6 +339,16 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
             out.push_str(
                 "<|tool_call>call:aimee_cli{command:\"CMD\",args:[\"ARG\"]}<tool_call|>\n",
             );
+        }
+        ModelToolDialect::MuseAtem => {
+            out.push_str("# Aimee Native CLI Tool\n");
+            out.push_str("Invoke Aimee commands via `aimee_cli` using ATEM:\n");
+            out.push_str("<atem:function_calls>\n<atem:invoke name=\"aimee_cli\">\n<atem:parameter name=\"command\">CMD</atem:parameter>\n<atem:parameter name=\"args\">[\"ARG\"]</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n");
+        }
+        ModelToolDialect::MistralTekken => {
+            out.push_str("# Aimee Native CLI Tool\n");
+            out.push_str("Invoke Aimee commands via `aimee_cli`:\n");
+            out.push_str("[TOOL_CALLS]aimee_cli[ARGS]{\"command\":\"CMD\",\"args\":[\"ARG\"]}\n");
         }
         ModelToolDialect::GenericJson => {
             out.push_str("# Aimee Native CLI Tool (`aimee_cli`)\n");
@@ -365,6 +384,14 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
                 )),
                 ModelToolDialect::Gemma4 => out.push_str(&format!(
                     "- {}: <|tool_call>call:aimee_cli{{command:\"{short_cmd}\",args:{args_json}}}<tool_call|>\n",
+                    ex.intent
+                )),
+                ModelToolDialect::MuseAtem => out.push_str(&format!(
+                    "- {}: <atem:function_calls><atem:invoke name=\"aimee_cli\"><atem:parameter name=\"command\">{short_cmd}</atem:parameter><atem:parameter name=\"args\">{args_json}</atem:parameter></atem:invoke></atem:function_calls>\n",
+                    ex.intent
+                )),
+                ModelToolDialect::MistralTekken => out.push_str(&format!(
+                    "- {}: [TOOL_CALLS]aimee_cli[ARGS]{{\"command\":\"{short_cmd}\",\"args\":{args_json}}}\n",
                     ex.intent
                 )),
                 ModelToolDialect::GenericJson => out.push_str(&format!(
@@ -543,6 +570,53 @@ pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
             }
     }
 
+    // 3. Muse Glimmer 1.5 ATEM `<atem:function_calls><atem:invoke name="aimee_cli">...`
+    // (also tolerating a stop-token-stripped trailing `</atem:function_calls>`).
+    let mut arest = content;
+    while let Some(start) = arest.find("<atem:invoke name=\"aimee_cli\">") {
+        let after = &arest[start + "<atem:invoke name=\"aimee_cli\">".len()..];
+        let Some(end) = after.find("</atem:invoke>") else {
+            break;
+        };
+        let block = &after[..end];
+        arest = &after[end + "</atem:invoke>".len()..];
+        if let Some(command) = extract_atem_param(block, "command") {
+            let args_raw = extract_atem_param(block, "args");
+            let args = args_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .map(|v| parse_args_field(Some(&v)))
+                .or_else(|| args_raw.map(|s| vec![s]))
+                .unwrap_or_default();
+            calls.push(ParsedCliCall {
+                id: format!("call_atem_{seq}"),
+                command: command.trim().to_string(),
+                args,
+            });
+            seq += 1;
+        }
+    }
+
+    // 4. NemoChonk / Mistral Tekken v15 `[TOOL_CALLS]aimee_cli[ARGS]{...}` blocks.
+    let mut mrest = content;
+    while let Some(start) = mrest.find("[TOOL_CALLS]aimee_cli[ARGS]") {
+        let after = mrest[start + "[TOOL_CALLS]aimee_cli[ARGS]".len()..].trim_start();
+        let Some((json_slice, consumed)) = extract_balanced_json_object(after) else {
+            break;
+        };
+        mrest = &after[consumed..];
+        if let Ok(v) = serde_json::from_str::<Value>(json_slice)
+            && let Some(command) = v.get("command").and_then(|x| x.as_str())
+        {
+            calls.push(ParsedCliCall {
+                id: format!("call_tekken_{seq}"),
+                command: command.trim().to_string(),
+                args: parse_args_field(v.get("args")),
+            });
+            seq += 1;
+        }
+    }
+
     calls
 }
 
@@ -554,13 +628,59 @@ fn extract_xml_param(block: &str, key: &str) -> Option<String> {
     Some(after[..end].trim().to_string())
 }
 
-/// Strip completed-hop `<think>...</think>` and Gemma4 `<|channel>thought...<channel|>`
+fn extract_atem_param(block: &str, key: &str) -> Option<String> {
+    let open = format!("<atem:parameter name=\"{key}\">");
+    let start = block.find(&open)?;
+    let after = &block[start + open.len()..];
+    let end = after.find("</atem:parameter>")?;
+    Some(after[..end].trim().to_string())
+}
+
+fn extract_balanced_json_object(s: &str) -> Option<(&str, usize)> {
+    if !s.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = idx + ch.len_utf8();
+                    return Some((&s[..end], end));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strip completed-hop `<think>...</think>`, Gemma4 `<|channel>thought...<channel|>`,
+/// NemoChonk `[THINK]...[/THINK]`, and Muse Glimmer ATEM `to=self<|message|>...<|eom|>`
 /// blocks before appending `<tool_response>` in a multi-hop hybrid loop.
 pub fn strip_completed_think(text: &str) -> String {
     let mut s = text.to_string();
     for (open, close) in [
         ("<think>", "</think>"),
         ("<|channel>thought", "<channel|>"),
+        ("[THINK]", "[/THINK]"),
+        ("<|start|>assistant to=self<|message|>", "<|eom|>"),
+        ("to=self<|message|>", "<|eom|>"),
     ] {
         while let Some(start) = s.find(open) {
             if let Some(rel_end) = s[start + open.len()..].find(close) {
@@ -776,6 +896,8 @@ pub fn attach_triggered_grammar(model: &str, bank: &NativeToolsBank, body: &mut 
     }
     let trigger = match detect_dialect(model) {
         ModelToolDialect::Gemma4 => "<|tool_call>",
+        ModelToolDialect::MuseAtem => "<atem:function_calls>",
+        ModelToolDialect::MistralTekken => "[TOOL_CALLS]",
         _ => "<tool_call>",
     };
     obj.insert(
@@ -1437,5 +1559,59 @@ mod tests {
         assert!(enum_vals.contains(&"memory store"));
         assert!(enum_vals.contains(&"index span"));
         assert!(!enum_vals.contains(&"git"));
+    }
+
+    #[test]
+    fn renders_and_parses_muse_glimmer_atem_and_nemochonk_tekken_dialects() {
+        let bank = sample_bank();
+
+        // Muse Glimmer 1.5 (ATEM) dialect detection, rendering, grammar trigger, and parsing.
+        assert_eq!(detect_dialect("Muse-Glimmer-1.5-30B-NVFP4"), ModelToolDialect::MuseAtem);
+        assert_eq!(detect_dialect("muse-glimmer-1.5-30b"), ModelToolDialect::MuseAtem);
+        let muse = render_tool_bank_for_model("muse-glimmer-1.5-30b", &bank);
+        assert!(muse.contains("<atem:function_calls>"));
+        assert!(muse.contains("<atem:invoke name=\"aimee_cli\">"));
+        assert!(muse.contains("<atem:parameter name=\"command\">index span</atem:parameter>"));
+
+        let mut mbody = json!({"model": "muse-glimmer-1.5-30b"});
+        attach_triggered_grammar("muse-glimmer-1.5-30b", &bank, &mut mbody);
+        assert_eq!(mbody["aimee_native_grammar"]["trigger"], "<atem:function_calls>");
+
+        let atem_raw = "<|start|>assistant to=self<|message|>plan<|eom|><atem:function_calls>\n<atem:invoke name=\"aimee_cli\">\n<atem:parameter name=\"command\">index span</atem:parameter>\n<atem:parameter name=\"args\">[\"foo.rs\",\"1\",\"20\"]</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let acalls = parse_raw_native_cli_calls(atem_raw);
+        assert_eq!(acalls.len(), 1);
+        assert_eq!(acalls[0].command, "index span");
+        assert_eq!(acalls[0].args, vec!["foo.rs", "1", "20"]);
+
+        // Stop-token-stripped ATEM (`</atem:function_calls>` removed) still parses cleanly.
+        let atem_stopped = "<atem:function_calls>\n<atem:invoke name=\"aimee_cli\">\n<atem:parameter name=\"command\">memory search</atem:parameter>\n<atem:parameter name=\"args\">[\"cobalt\"]</atem:parameter>\n</atem:invoke>";
+        let ascalls = parse_raw_native_cli_calls(atem_stopped);
+        assert_eq!(ascalls.len(), 1);
+        assert_eq!(ascalls[0].command, "memory search");
+        assert_eq!(ascalls[0].args, vec!["cobalt"]);
+
+        // NemoChonk (Mistral Tekken v15) dialect detection, rendering, grammar trigger, and parsing.
+        assert_eq!(detect_dialect("NemoChonk-Nano-95B-A7B-Preview"), ModelToolDialect::MistralTekken);
+        assert_eq!(detect_dialect("nemochonk-nano-95b"), ModelToolDialect::MistralTekken);
+        let nemo = render_tool_bank_for_model("nemochonk-nano-95b", &bank);
+        assert!(nemo.contains("[TOOL_CALLS]aimee_cli[ARGS]"));
+        assert!(nemo.contains("\"command\":\"index span\""));
+
+        let mut nbody = json!({"model": "nemochonk-nano-95b"});
+        attach_triggered_grammar("nemochonk-nano-95b", &bank, &mut nbody);
+        assert_eq!(nbody["aimee_native_grammar"]["trigger"], "[TOOL_CALLS]");
+
+        let tekken_raw = "[THINK]need symbol[/THINK][TOOL_CALLS]aimee_cli[ARGS]{\"command\":\"index span\",\"args\":[\"bar.rs\",\"10\",\"30\"]}</s>";
+        let tcalls = parse_raw_native_cli_calls(tekken_raw);
+        assert_eq!(tcalls.len(), 1);
+        assert_eq!(tcalls[0].command, "index span");
+        assert_eq!(tcalls[0].args, vec!["bar.rs", "10", "30"]);
+
+        // Think-block stripping covers both NemoChonk `[THINK]...[/THINK]` and Muse Glimmer `to=self<|message|>...<|eom|>`.
+        assert_eq!(strip_completed_think("[THINK]internal[/THINK]answer"), "answer");
+        assert_eq!(
+            strip_completed_think("<|start|>assistant to=self<|message|>internal<|eom|>answer"),
+            "answer"
+        );
     }
 }
