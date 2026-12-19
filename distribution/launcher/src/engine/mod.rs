@@ -28,6 +28,8 @@ pub const SUPPORTED_MODELS: &[&str] = &[
     "gemma4-26b",
     "qwen3-8-27b",
     "qwen4-35b-a3b",
+    "muse-glimmer-1.5-30b",
+    "nemochonk-nano-95b",
 ];
 
 pub const MAX_TASK_HINT_BYTES: usize = 1024;

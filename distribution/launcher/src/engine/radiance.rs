@@ -190,15 +190,29 @@ pub fn sync_bank_with_radiance(
         .json(&bank_payload)
         .send()
         .context("failed to reach Radiance /v1/native/banks")?;
+    let status = resp.status();
     ensure!(
-        resp.status().is_success(),
+        status.is_success(),
         "Radiance /v1/native/banks failed: HTTP {}",
-        resp.status()
+        status
     );
+    let resp_json = resp.json::<Value>().ok();
+    let format = resp_json
+        .as_ref()
+        .and_then(|v| v.get("format"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let n_tokens = resp_json
+        .as_ref()
+        .and_then(|v| v.get("n_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     eprintln!(
-        "Aimee Native (Radiance): prepared bank {} (model={}, records={}, bytes={})",
+        "Aimee Native (Radiance): prepared bank {} (model={}, format={}, tokens={}, records={}, bytes={})",
         bank_id,
         model,
+        format,
+        n_tokens,
         primitive.records.len(),
         text.len()
     );
@@ -267,15 +281,29 @@ pub fn sync_static_bank_with_radiance(
         .json(&bank_payload)
         .send()
         .context("failed to reach Radiance /v1/native/banks")?;
+    let status = resp.status();
     ensure!(
-        resp.status().is_success(),
+        status.is_success(),
         "Radiance /v1/native/banks failed: HTTP {}",
-        resp.status()
+        status
     );
+    let resp_json = resp.json::<Value>().ok();
+    let format = resp_json
+        .as_ref()
+        .and_then(|v| v.get("format"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let n_tokens = resp_json
+        .as_ref()
+        .and_then(|v| v.get("n_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     eprintln!(
-        "Aimee Native (Radiance): prepared static slot0+1 bank {} (model={}, bytes={})",
+        "Aimee Native (Radiance): prepared static slot0+1 bank {} (model={}, format={}, tokens={}, bytes={})",
         bank_id,
         model,
+        format,
+        n_tokens,
         text.len()
     );
 
@@ -744,5 +772,34 @@ mod tests {
         assert!(t2_user.starts_with("second question"));
         assert!(t2_user.contains("Completely different turn-2 memory fact"));
         assert!(!t2_user.contains(p1.records[0].content.as_str()));
+    }
+
+    #[test]
+    fn radiance_sync_supports_muse_glimmer_and_nemochonk_models() {
+        assert!(SUPPORTED_MODELS.contains(&"muse-glimmer-1.5-30b"));
+        assert!(SUPPORTED_MODELS.contains(&"nemochonk-nano-95b"));
+
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let state = Mutex::new(BankState::default());
+        let p = sample_primitive("1");
+
+        let mut ids = Vec::new();
+        for model in ["muse-glimmer-1.5-30b", "nemochonk-nano-95b"] {
+            let id = sync_bank_with_radiance(&http, &url, &state, model, &p)
+                .unwrap()
+                .unwrap();
+            assert!(id.starts_with("aimee-"));
+            let id_again = sync_bank_with_radiance(&http, &url, &state, model, &p)
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, id_again);
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+        let prepares = &mock.lock().unwrap().prepares;
+        assert_eq!(prepares.len(), 2);
+        assert_eq!(prepares[0], ids[0]);
+        assert_eq!(prepares[1], ids[1]);
     }
 }

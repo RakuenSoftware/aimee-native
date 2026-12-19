@@ -1,6 +1,6 @@
 # Radiance native memory (`serve-radiance`)
 
-`serve-radiance` connects all six supported models to **Radiance** over
+`serve-radiance` connects all eight supported models to **Radiance** over
 Radiance's named native-bank endpoints (`/v1/native/banks`), keeping memory out
 of `messages` while enforcing the same Aimee mTLS authority boundary as vLLM.
 
@@ -19,10 +19,15 @@ benchmarks, see [Radiance and Qwen4](radiance-qwen4.md).
 | Gemma4 26B A4B | `aimee-gemma4-26b` (`gemma4-26b`) | MoE Attention (sliding + global) | Paged Attention KV (`prefix_cache`) |
 | Qwen 3.8 27B | `aimee-qwen3-8-27b` (`qwen3-8-27b`) | Hybrid Attention + Gated DeltaNet | Attention KV + DeltaNet (`prefix_cache` + `ckpt_store`) |
 | Qwen4 35B A3B | `aimee-qwen4-35b-a3b` (`qwen4-35b-a3b`) | Hybrid MoE Attention + Gated DeltaNet + PLE | Attention KV + DeltaNet (`prefix_cache` + `ckpt_store`) |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | Paged Attention KV + window snapshot (`prefix_cache` + `ckpt_store`) |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Mistral Tekken v15) | Paged Attention KV + linear state (`prefix_cache` + `ckpt_store`) |
 
-Only `qwen4-35b-a3b` (`IQ6R` on dual RX 7900 XTX, Radiance 2.9.0) has recorded
-bare-metal GPU validation in [Radiance and Qwen4](radiance-qwen4.md). The other
-profiles above define the integration contract and require hardware-specific
+Bare-metal dual-RX 7900 XTX (`.252`) validation is recorded for:
+- `qwen4-35b-a3b` (`IQ6R` on Radiance 2.9.0+, see [Radiance and Qwen4](radiance-qwen4.md)).
+- `muse-glimmer-1.5-30b` (`NVFP4` safetensors on Radiance 2.11.0+, `tp=2`, `kv-cache-dtype: fp8`, `format: "atem"`, 96.3% warmed bank prefix-cache hit on Turn 1 / 96.5% on Turn 2).
+- `nemochonk-nano-95b` (`MXFP` safetensors on Radiance 2.11.0+, `tp=2`, `placement: expert_tiered`, `RADIANCE_CPU_TAIL=1`, `kv-cache-dtype: fp8`, `format: "mistral"`, 92.9% warmed bank prefix-cache hit on Turn 1 & Turn 2).
+
+The remaining profiles above define the integration contract and require hardware-specific
 qualification before production deployment.
 
 ## Feature parity with vLLM
@@ -74,9 +79,10 @@ aimee-gemma4-12b serve-radiance \
 ## Example `/etc/smoothllm/radiance.yaml`
 
 All models require `prefix-cache-mib` and Radiance's named native-bank
-endpoints. Hybrid Attention + Gated DeltaNet models (`qwen3-8-27b` and
-`qwen4-35b-a3b`) also require `checkpoint-policy` and `checkpoint-slots` so
-Radiance snapshots recurrent state alongside paged KV:
+endpoints. Hybrid linear-state models (`qwen3-8-27b`, `qwen4-35b-a3b`,
+`nemochonk-nano-95b`) and sliding-window models (`muse-glimmer-1.5-30b`) also
+require `checkpoint-policy` and `checkpoint-slots` so Radiance snapshots
+recurrent or sliding-window state alongside paged KV:
 
 ```yaml
 server:
@@ -129,6 +135,31 @@ models:
     prefix-resume: nearest
     checkpoint-policy: tip-only
     checkpoint-slots: 32
+
+  muse-glimmer-1.5-30b:
+    model: /models/Muse-Glimmer-1.5-30B-NVFP4
+    tp: 2
+    kv-cache-dtype: fp8
+    vision-tower-placement: ram
+    max-model-len: 262144
+    max-num-seqs: 4
+    prefix-cache-mib: 4096
+    prefix-resume: nearest
+    checkpoint-policy: geometric-backoff
+    checkpoint-slots: 128
+
+  nemochonk-nano-95b:
+    model: /models/NemoChonk-Nano-95B-A7B-Preview
+    tp: 2
+    placement: expert_tiered
+    host-pool-mib: 65536
+    kv-cache-dtype: fp8
+    max-model-len: 262144
+    max-num-seqs: 4
+    prefix-cache-mib: 4096
+    prefix-resume: nearest
+    checkpoint-policy: geometric-backoff
+    checkpoint-slots: 128
 ```
 
 ## Adding another inference engine
