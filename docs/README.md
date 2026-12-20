@@ -20,9 +20,9 @@ flowchart TD
 
 | Task | Guide |
 |---|---|
+| Install the multi-engine launcher, signed `v0.3.4` vLLM plugins, or all 8 vLLM wheels from source | [Installation](install.md) |
 | Understand the 3-slot layout, prefix caching, and failure modes | [Architecture](architecture.md) |
 | Enable `--native-tools`, 5 model dialects, hybrid loop, and telemetry | [Native CLI tools](native-tools.md) |
-| Install the multi-engine launcher or signed `v0.3.4` vLLM plugins | [Installation](install.md) |
 | Compare all 7 engines, 8 models, and CLI flags | [Supported engines](engines.md) |
 | Configure, serve, upgrade, and troubleshoot vLLM plugins | [vLLM plugin usage](usage.md) |
 | Run all 8 models on Radiance (`serve-radiance`) | [Radiance guide](radiance.md) |
