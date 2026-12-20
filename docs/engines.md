@@ -49,17 +49,21 @@ flowchart TB
 
 | Model | Adapter ID (`SUPPORTED_MODELS`) | Architecture | Tool dialect | vLLM plugin | Recorded hardware validation |
 |---|---|---|---|---|---|
-| Gemma4 E2B | `gemma4-e2b` | Attention + shared KV layers | `Gemma4` | `aimee-gemma4-e2b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
-| Gemma4 E4B | `gemma4-e4b` | Attention + shared KV layers | `Gemma4` | `aimee-gemma4-e4b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
-| Gemma4 12B | `gemma4-12b` | Sliding + global Attention | `Gemma4` | `aimee-gemma4-12b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
-| Gemma4 26B A4B | `gemma4-26b` | MoE sliding + global Attention | `Gemma4` | `aimee-gemma4-26b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
-| Qwen 3.8 27B | `qwen3-8-27b` | Hybrid Attention + Gated DeltaNet | `QwenXml` | `aimee-qwen3-8-27b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`), RX 7900 XTX (`Q4_K_M`) |
-| Qwen4 35B A3B | `qwen4-35b-a3b` | Hybrid MoE Attention + GDN + PLE | `QwenXml` | `aimee-qwen4-35b-a3b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.9.0+**) |
-| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | `aimee-muse-glimmer-1-5-30b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
-| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | `aimee-nemochonk-nano-95b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
+| Gemma4 E2B | `gemma4-e2b` | Attention + shared KV layers | `Gemma4` | `aimee-gemma4-e2b` (`v0.3.4`) | RTX 5080: `llama.cpp` (`b13546`), vLLM (`0.30.0`), SGLang (`1.0.1`) |
+| Gemma4 E4B | `gemma4-e4b` | Attention + shared KV layers | `Gemma4` | `aimee-gemma4-e4b` (`v0.3.4`) | RTX 5080: `llama.cpp` (`b13546`), vLLM (`0.30.0`), SGLang (`1.0.1`) |
+| Gemma4 12B | `gemma4-12b` | Sliding + global Attention | `Gemma4` | `aimee-gemma4-12b` (`v0.3.4`) | RTX 5080: `llama.cpp` (`b13546`), vLLM (`0.30.0`), SGLang (`1.0.1`), Basalt (`v0.10.0`) |
+| Gemma4 26B A4B | `gemma4-26b` | MoE sliding + global Attention | `Gemma4` | `aimee-gemma4-26b` (`v0.3.4`) | RTX 5080: `llama.cpp` (`b13546`), vLLM (`0.30.0`), SGLang (`1.0.1`), Basalt (`v0.10.0`) |
+| Qwen 3.8 27B | `qwen3-8-27b` | Hybrid Attention + Gated DeltaNet | `QwenXml` | `aimee-qwen3-8-27b` (`v0.3.4`) | RTX 5080: `llama.cpp` (`b13546`), vLLM (`0.30.0`, `UD-Q2_K_XL`), SGLang (`1.0.1`, `QUASAR-NVFP4`); RX 7900 XTX (`Q4_K_M`) |
+| Qwen4 35B A3B | `qwen4-35b-a3b` | Hybrid MoE Attention + GDN + PLE | `QwenXml` | `aimee-qwen4-35b-a3b` (source build) | Dual RX 7900 XTX: Radiance **2.9.0+**; RTX 5080: `llama.cpp` (`b13546`), SGLang (`1.0.1`), Basalt (`v0.10.0`), Strata CUDA 13 |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | `aimee-muse-glimmer-1-5-30b` (source build) | Dual RX 7900 XTX: Radiance **2.11.0+**; RTX 5080: `llama.cpp` (`b13546`) |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | `aimee-nemochonk-nano-95b` (source build) | Dual RX 7900 XTX: Radiance **2.11.0+**; RTX 5080: `llama.cpp` (`b13546`), Basalt (`v0.10.0`), Strata CUDA 13 |
 
-Unvalidated engine and model pairs define the integration contract and require
-hardware qualification on your target stack before production use.
+See the [multi-engine RTX 5080 validation report](validation/multi-engine-rtx5080-20261220.md)
+for exact timings, offload flags, and upstream engine boundaries (such as
+single-card dense VRAM limits on Basalt and upstream vLLM `0.30.0` / SGLang
+`1.0.1` model-loader gaps). Unvalidated engine and model pairs define the
+integration contract and require hardware qualification on your target stack
+before production use.
 
 ## Shared behavior across all HTTP-bridged engines
 
@@ -101,6 +105,11 @@ aimee-native --root /var/lib/aimee-native serve-sglang \
   --upstream-url http://127.0.0.1:30000 \
   --store all
 ```
+
+On a single 16 GiB GPU with host RAM offload, pass `--cpu-offload-gb N` for
+Gemma 4 and Qwen 3.8 (`--fp4-gemm-backend marlin` for NVFP4 checkpoints), or
+`--enable-paged-experts --paged-experts-num-resident 32 --paged-experts-host-memory-gb 64`
+for Qwen4-35B-A3B FP8 so pinned PLE host embeddings stay off the device.
 
 ### MLX (`mlx_lm.server`, Apple Silicon)
 

@@ -5,7 +5,7 @@ use super::base::{
 
 pub const SPEC: ModelSpec = ModelSpec {
     id: "qwen4-35b-a3b",
-    model_types: &["qwen4_moe_text"],
+    model_types: &["qwen4_moe_text", "qwen4_exp_text"],
     num_hidden_layers: 40,
     hidden_size: 2048,
     num_attention_heads: 16,

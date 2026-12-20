@@ -133,6 +133,7 @@ class VllmEngine(EngineClient):
             offload_params = [
                 'gate_up_proj.weight', 'down_proj.weight', 'in_proj_qkvz.weight',
                 'in_proj_ba.weight', 'out_proj.weight', 'qkv_proj.weight', 'o_proj.weight',
+                'w13_weight', 'w2_weight',
             ]
         if offload_params is not None:
             if not isinstance(offload_params, list) or not offload_params or any(not isinstance(p, str) or not p for p in offload_params):

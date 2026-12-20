@@ -14,6 +14,8 @@ class CliTests(unittest.TestCase):
             args,_=command(path)
             self.assertEqual(args[args.index('--cpu-offload-gb')+1],'40')
             self.assertIn('in_proj_qkvz.weight',args)
+            self.assertIn('w13_weight',args)
+            self.assertIn('w2_weight',args)
             self.assertNotIn('conv1d.weight',args)
             self.assertNotIn('A_log',args)
             self.assertEqual(args[args.index('--mamba-ssm-cache-dtype')+1],'float32')

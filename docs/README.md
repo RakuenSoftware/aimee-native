@@ -49,7 +49,8 @@ as-is; newer work adds reports instead of editing older evidence.
 | [Signed v0.3.4 bundle INSTALL.md](../distribution/release/github/v0.3.4/INSTALL.md) | Immutable installation sheet hashed in the `v0.3.4` manifest |
 | [Final v0.3.4 qualification](validation/public-release-20261103.md) | Clean install, upgrade, rollback, and restore checks (**204** checks) |
 | [Aimee v1.0.2 validation](validation/aimee-v1.0.2-20261103.md) | Live application protocol checks on `.252` (**27** checks) |
-| [RTX 5080 validation](validation/aimee-5080-20261103.md) | CUDA **13.0** execution checks for the rebuilt five-model wheel set |
+| [RTX 5080 validation (2026-11-03)](validation/aimee-5080-20261103.md) | CUDA **13.0** execution checks for the rebuilt five-model wheel set |
+| [Multi-engine RTX 5080 validation (2026-12-20)](validation/multi-engine-rtx5080-20261220.md) | All **8** models across **7** engines on RTX 5080 + **96 GiB** RAM (`llama.cpp`, SGLang, vLLM, Basalt, Strata, Radiance, MLX) |
 | [Public release preparation](public-release.md) | 2026-11-03 AGPL transition, secret scan review, and release gates |
 | [Model plugin layout](../distribution/vllm/MODEL_PLUGINS.md) | Dedicated plugin namespaces, ABI layout, and 0.3.2/0.3.3 history |
 

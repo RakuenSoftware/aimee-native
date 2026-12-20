@@ -60,14 +60,14 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
 | Model | Adapter ID | Tool dialect | Multi-engine launcher (6 HTTP engines) | Dedicated vLLM plugin |
 |---|---|---|---|---|
-| Gemma4 E2B | `gemma4-e2b` | `Gemma4` | Supported | `aimee-gemma4-e2b` (in `v0.3.4` wheels) |
-| Gemma4 E4B | `gemma4-e4b` | `Gemma4` | Supported | `aimee-gemma4-e4b` (in `v0.3.4` wheels) |
-| Gemma4 12B | `gemma4-12b` | `Gemma4` | Supported | `aimee-gemma4-12b` (in `v0.3.4` wheels) |
-| Gemma4 26B A4B | `gemma4-26b` | `Gemma4` | Supported | `aimee-gemma4-26b` (in `v0.3.4` wheels) |
-| Qwen 3.8 27B | `qwen3-8-27b` | `QwenXml` | Supported | `aimee-qwen3-8-27b` (in `v0.3.4` wheels) |
-| Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+** | `aimee-qwen4-35b-a3b` (source build) |
-| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+** | `aimee-muse-glimmer-1-5-30b` (source build) |
-| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+** | `aimee-nemochonk-nano-95b` (source build) |
+| Gemma4 E2B | `gemma4-e2b` | `Gemma4` | Validated on `llama.cpp`, SGLang | `aimee-gemma4-e2b` (validated, `v0.3.4` wheels) |
+| Gemma4 E4B | `gemma4-e4b` | `Gemma4` | Validated on `llama.cpp`, SGLang | `aimee-gemma4-e4b` (validated, `v0.3.4` wheels) |
+| Gemma4 12B | `gemma4-12b` | `Gemma4` | Validated on `llama.cpp`, SGLang, Basalt | `aimee-gemma4-12b` (validated, `v0.3.4` wheels) |
+| Gemma4 26B A4B | `gemma4-26b` | `Gemma4` | Validated on `llama.cpp`, SGLang, Basalt | `aimee-gemma4-26b` (validated, `v0.3.4` wheels) |
+| Qwen 3.8 27B | `qwen3-8-27b` | `QwenXml` | Validated on `llama.cpp`, SGLang | `aimee-qwen3-8-27b` (validated, `v0.3.4` wheels) |
+| Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+**, `llama.cpp`, SGLang, Basalt, Strata | `aimee-qwen4-35b-a3b` (source build) |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+**, `llama.cpp` | `aimee-muse-glimmer-1-5-30b` (source build) |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+**, `llama.cpp`, Basalt, Strata | `aimee-nemochonk-nano-95b` (source build) |
 
 ## Authority boundary
 
@@ -101,6 +101,10 @@ These guarantees have clear edges:
   NVIDIA RTX 5080 (CUDA **13.0**, vLLM **0.30.0**). Bare-metal dual-RX 7900
   XTX (`tp=2`) validation on Radiance covers Qwen4-35B-A3B (**2.9.0+**), Muse
   Glimmer 1.5 30B (**2.11.0+**), and NemoChonk Nano 95B A7B (**2.11.0+**).
+  Live multi-engine RTX 5080 validation (**8/8** `llama.cpp`, **6/8** SGLang,
+  **5/8** vLLM + **8/8** GPU wheel gates, **4/4** Basalt, **2/2** Strata) is
+  recorded in the
+  [multi-engine RTX 5080 validation report](docs/validation/multi-engine-rtx5080-20261220.md).
   Other engine and model combinations define the integration contract and need
   local hardware qualification before production deployment.
 
