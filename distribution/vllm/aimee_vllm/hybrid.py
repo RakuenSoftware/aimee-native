@@ -9,14 +9,37 @@ from pathlib import Path
 import torch
 
 
+def _read_model_config_and_tokenizer(root: Path):
+    cfg_path = root / 'config.json'
+    if not cfg_path.is_file() and (root / 'params.json').is_file():
+        cfg_path = root / 'params.json'
+    tok_path = root / 'tokenizer.json'
+    if not tok_path.is_file() and (root / 'tekken.json').is_file():
+        tok_path = root / 'tekken.json'
+    return cfg_path.read_bytes(), tok_path.read_bytes()
+
+
+def _recurrent_geometry(c: dict):
+    gdp = c.get('gdp') or {}
+    key_heads = gdp.get('n_qk_heads', c['linear_num_key_heads'])
+    val_heads = gdp.get('n_v_heads', c['linear_num_value_heads'])
+    key_dim = gdp.get('qk_head_dim', c['linear_key_head_dim'])
+    val_dim = gdp.get('v_head_dim', c['linear_value_head_dim'])
+    conv_k = gdp.get('conv_kernel_size', c['linear_conv_kernel_dim'])
+    if 'hybrid_layer_pattern' in c:
+        layers = {i for i, ch in enumerate(c['hybrid_layer_pattern']) if ch == 'M'}
+    else:
+        layers = {i for i, k in enumerate(c['layer_types']) if k == 'linear_attention'}
+    return key_heads, val_heads, key_dim, val_dim, conv_k, layers
+
+
 def validate_model_identity(spec, model_path, revision, runtime_config=None):
     """Bind derived states to the configured checkpoint, tokenizer and profile."""
     if (not isinstance(revision,str) or len(revision)<40
         or any(c not in '0123456789abcdef' for c in revision)):
         raise RuntimeError('hybrid serving requires an immutable model revision')
     root=Path(model_path)
-    config=(root/'config.json').read_bytes()
-    tokenizer=(root/'tokenizer.json').read_bytes()
+    config,tokenizer=_read_model_config_and_tokenizer(root)
     from .precision import runtime_profile,model_identity,encoder_weight_profile
     profile=runtime_profile(runtime_config or {})
     if profile and profile['quantization']=='fp8':
@@ -65,11 +88,11 @@ class HybridPrefix:
         if hashlib.sha256(self.data).hexdigest()!=digest:
             raise RuntimeError('hybrid payload checksum mismatch')
         c = self.architecture
-        q = c['linear_num_key_heads']*c['linear_key_head_dim']
-        v = c['linear_num_value_heads']*c['linear_value_head_dim']
-        shapes = {'conv':[1,2*q+v,c['linear_conv_kernel_dim']],
-                  'recurrent':[1,c['linear_num_value_heads'],c['linear_key_head_dim'],c['linear_value_head_dim']]}
-        layers = {i for i,k in enumerate(c['layer_types']) if k=='linear_attention'}
+        key_heads, val_heads, key_dim, val_dim, conv_k, layers = _recurrent_geometry(c)
+        q = key_heads * key_dim
+        v = val_heads * val_dim
+        shapes = {'conv':[1,2*q+v,conv_k],
+                  'recurrent':[1,val_heads,key_dim,val_dim]}
         parts = {};end=0
         for layout in m['layouts']:
             layer,part = layout['layer'],layout['part']
@@ -95,10 +118,11 @@ class HybridPrefix:
     def partition(self, rank, world):
         if (rank,world) in self.plans:return self.plans[rank,world]
         c=self.architecture
-        if not 0<=rank<world or any(c[k]%world for k in ('linear_num_key_heads','linear_num_value_heads')):
+        key_heads, val_heads, key_dim, val_dim, conv_k, _ = _recurrent_geometry(c)
+        if not 0<=rank<world or key_heads%world or val_heads%world:
             raise RuntimeError('hybrid tensor partition mismatch')
-        q=c['linear_num_key_heads']*c['linear_key_head_dim']
-        v=c['linear_num_value_heads']*c['linear_value_head_dim']
+        q=key_heads*key_dim
+        v=val_heads*val_dim
         result={}
         for layer,part in self.parts:
             if part!='conv':continue
@@ -106,7 +130,7 @@ class HybridPrefix:
             # Q/K/V are separate contiguous head groups. Each TP rank needs its
             # slice of all three, not one slice of the combined channel axis.
             conv=torch.cat([x.narrow(0,rank*(x.shape[0]//world),x.shape[0]//world)
-                            for x in conv.split([q,q,v],dim=0)],dim=0)[:,-(c['linear_conv_kernel_dim']-1):].contiguous()
+                            for x in conv.split([q,q,v],dim=0)],dim=0)[:,-(conv_k-1):].contiguous()
             recurrent=self.parts[layer,'recurrent'][0]
             recurrent=recurrent.narrow(0,rank*(recurrent.shape[0]//world),recurrent.shape[0]//world).transpose(-1,-2).contiguous()
             result[layer]=(conv,recurrent)

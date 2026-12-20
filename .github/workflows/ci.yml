@@ -20,7 +20,7 @@ jobs:
         run: cargo test --locked --no-default-features
       - name: Single-adapter isolated feature checks
         run: |
-          for f in adapter-gemma4-e2b adapter-gemma4-e4b adapter-gemma4-12b adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b; do
+          for f in adapter-gemma4-e2b adapter-gemma4-e4b adapter-gemma4-12b adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b adapter-muse-glimmer-1-5-30b adapter-nemochonk-nano-95b; do
             cargo check --locked --lib --no-default-features --features "vllm-client,$f"
           done
       - name: Launcher and model client tests

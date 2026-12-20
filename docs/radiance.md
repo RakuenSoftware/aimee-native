@@ -50,8 +50,8 @@ sequenceDiagram
 | Gemma4 26B A4B | `aimee-gemma4-26b` (`gemma4-26b`) | MoE sliding + global Attention | `Gemma4` | Paged Attention KV (`prefix_cache`) |
 | Qwen 3.8 27B | `aimee-qwen3-8-27b` (`qwen3-8-27b`) | Hybrid Attention + Gated DeltaNet | `QwenXml` | Attention KV + DeltaNet (`prefix_cache` + `ckpt_store`) |
 | Qwen4 35B A3B | `aimee-qwen4-35b-a3b` (`qwen4-35b-a3b`) | Hybrid MoE Attention + GDN + PLE | `QwenXml` | Attention KV + DeltaNet + `pin_qsa` (`prefix_cache` + `ckpt_store`) |
-| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | Paged Attention KV + window snapshot (`prefix_cache` + `ckpt_store`) |
-| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | Paged Attention KV + linear state (`prefix_cache` + `ckpt_store`) |
+| Muse Glimmer 1.5 30B | `aimee-muse-glimmer-1-5-30b` (`muse-glimmer-1.5-30b`) | Sliding + full Attention (ATEM) | `MuseAtem` | Paged Attention KV + window snapshot (`prefix_cache` + `ckpt_store`) |
+| NemoChonk Nano 95B A7B | `aimee-nemochonk-nano-95b` (`nemochonk-nano-95b`) | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | Paged Attention KV + linear state (`prefix_cache` + `ckpt_store`) |
 
 Bare-metal dual-RX 7900 XTX (`.252`) validation is recorded for three profiles:
 

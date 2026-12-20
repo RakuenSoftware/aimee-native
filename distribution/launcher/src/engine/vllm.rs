@@ -97,7 +97,12 @@ impl InferenceEngine for VllmEngine {
         serving["max_memory_tokens"] = json!(policy.limit_tokens);
 
         let model_dir = PathBuf::from(serving["model"].as_str().context("model required")?);
-        let config_raw = fs::read(model_dir.join("config.json"))?;
+        let config_path = if model_dir.join("config.json").is_file() {
+            model_dir.join("config.json")
+        } else {
+            model_dir.join("params.json")
+        };
+        let config_raw = fs::read(config_path)?;
         let identity = thin_client::open(&connection)?;
         // Recipient is bound to the actual enrolled identity, never supplied
         // by the HTTP caller or an operator-maintained account map.

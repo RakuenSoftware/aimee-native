@@ -36,10 +36,10 @@ impl RecurrentSpec {
     }
 }
 
-/// How non-full-attention layers behave in a periodic layer schedule.
+/// How non-full-attention layers behave in a layer schedule.
 #[derive(Clone, Copy, Debug)]
 pub enum LayerSchedule {
-    /// Periodic sliding + full attention (e.g. Gemma4).
+    /// Periodic sliding + full attention with distinct global head dims (e.g. Gemma4).
     SlidingAndFull {
         period: u64,
         global_head_dim: u64,
@@ -47,9 +47,21 @@ pub enum LayerSchedule {
         /// `None` requires `num_global_key_value_heads` to be null and uses `kv_heads`.
         global_kv_heads: Option<u64>,
     },
+    /// Periodic sliding + full attention with uniform `head_dim` and `num_key_value_heads`
+    /// across all layers (e.g. Muse Glimmer 1.5).
+    SlidingAndFullUniform {
+        period: u64,
+        sliding_window: u64,
+    },
     /// Periodic linear recurrent + full attention (e.g. Qwen 3.8 / Qwen4).
     LinearAndFull {
         period: u64,
+        recurrent: RecurrentSpec,
+    },
+    /// Explicit Megatron-style hybrid pattern string (e.g. NemoChonk / Mistral 5),
+    /// where `'*'` marks attention layers and `'M'` marks linear/GDP recurrent layers.
+    HybridPattern {
+        pattern: &'static str,
         recurrent: RecurrentSpec,
     },
 }
@@ -69,6 +81,17 @@ pub enum RopeSpec {
         full_theta: f64,
         full_partial_rotary_factor: f64,
     },
+    /// Per-layer `layer_rope_theta` with NoPE (`0`) on every `period`-th layer
+    /// (e.g. Muse Glimmer 1.5).
+    PerLayerNoPe {
+        rope_type: &'static str,
+        theta: f64,
+        period: u64,
+    },
+    /// NoPE global attention (`nope == "nope"`) with base `rope_theta` (e.g. NemoChonk).
+    NoPe {
+        rope_theta: f64,
+    },
 }
 
 /// Mixture-of-Experts validation constraints.
@@ -80,6 +103,8 @@ pub enum MoeSpec {
     GatedMoe { num_experts: u64 },
     /// Config must set `num_experts == n` (no `enable_moe_block` flag required).
     ExpertsOnly { num_experts: u64 },
+    /// Config must set `moe.num_experts == n` (Mistral `params.json`) or top-level `num_experts == n`.
+    NestedMoe { num_experts: u64 },
     /// No MoE config constraints (dense model without `enable_moe_block`).
     None,
 }
@@ -140,7 +165,9 @@ impl ModelSpec {
         };
         let period = match self.schedule {
             LayerSchedule::SlidingAndFull { period, .. }
+            | LayerSchedule::SlidingAndFullUniform { period, .. }
             | LayerSchedule::LinearAndFull { period, .. } => period as usize,
+            LayerSchedule::HybridPattern { .. } => return None,
         };
         let layers = self.num_hidden_layers as usize;
         let unshared = layers.checked_sub(num_kv_shared_layers as usize)?;
@@ -161,21 +188,31 @@ impl ModelSpec {
 
     pub fn validate(&self, config: &Value) -> Result<()> {
         let c = config.get("text_config").unwrap_or(config);
-        ensure!(
-            c["model_type"]
-                .as_str()
-                .is_some_and(|t| self.model_types.contains(&t)),
-            "wrong model for {}",
-            self.id
-        );
-        for (key, expected) in [
-            ("num_hidden_layers", self.num_hidden_layers),
-            ("hidden_size", self.hidden_size),
-            ("num_attention_heads", self.num_attention_heads),
-            ("num_key_value_heads", self.num_key_value_heads),
-            ("head_dim", self.head_dim),
+        let allow_mistral_params = matches!(self.schedule, LayerSchedule::HybridPattern { .. });
+        if let Some(model_type) = c["model_type"].as_str() {
+            ensure!(
+                self.model_types.contains(&model_type),
+                "wrong model for {}",
+                self.id
+            );
+        } else {
+            ensure!(
+                allow_mistral_params && c["hybrid_layer_pattern"].is_string(),
+                "wrong model for {}",
+                self.id
+            );
+        }
+        for (hf_key, mistral_key, expected) in [
+            ("num_hidden_layers", "n_layers", self.num_hidden_layers),
+            ("hidden_size", "dim", self.hidden_size),
+            ("num_attention_heads", "n_heads", self.num_attention_heads),
+            ("num_key_value_heads", "n_kv_heads", self.num_key_value_heads),
+            ("head_dim", "head_dim", self.head_dim),
         ] {
-            ensure!(c[key].as_u64() == Some(expected), "{}: {key} mismatch", self.id);
+            let actual = c[hf_key]
+                .as_u64()
+                .or_else(|| allow_mistral_params.then(|| c[mistral_key].as_u64()).flatten());
+            ensure!(actual == Some(expected), "{}: {hf_key} mismatch", self.id);
         }
 
         match self.moe {
@@ -188,6 +225,12 @@ impl ModelSpec {
             }
             MoeSpec::ExpertsOnly { num_experts } => {
                 ensure!(c["num_experts"].as_u64() == Some(num_experts), "{}: num_experts mismatch", self.id);
+            }
+            MoeSpec::NestedMoe { num_experts } => {
+                let actual = c["moe"]["num_experts"]
+                    .as_u64()
+                    .or_else(|| c["num_experts"].as_u64());
+                ensure!(actual == Some(num_experts), "{}: num_experts mismatch", self.id);
             }
             MoeSpec::None => {}
         }
@@ -226,17 +269,16 @@ impl ModelSpec {
             SharedKvSpec::NotApplicable => {}
         }
 
-        let types = c["layer_types"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("missing layer layout"))?;
-        ensure!(types.len() as u64 == self.num_hidden_layers, "{}: layer count mismatch", self.id);
-
         match self.schedule {
             LayerSchedule::SlidingAndFull {
                 period,
                 global_head_dim,
                 global_kv_heads,
             } => {
+                let types = c["layer_types"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("missing layer layout"))?;
+                ensure!(types.len() as u64 == self.num_hidden_layers, "{}: layer count mismatch", self.id);
                 ensure!(
                     c["global_head_dim"].as_u64() == Some(global_head_dim),
                     "{}: global_head_dim mismatch",
@@ -263,7 +305,33 @@ impl ModelSpec {
                     ensure!(kind == expected, "{}: layer {i} mismatch", self.id);
                 }
             }
+            LayerSchedule::SlidingAndFullUniform {
+                period,
+                sliding_window,
+            } => {
+                let types = c["layer_types"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("missing layer layout"))?;
+                ensure!(types.len() as u64 == self.num_hidden_layers, "{}: layer count mismatch", self.id);
+                ensure!(
+                    c["sliding_window"].as_u64() == Some(sliding_window),
+                    "{}: sliding_window mismatch",
+                    self.id
+                );
+                for (i, kind) in types.iter().enumerate() {
+                    let expected = if (i as u64) % period == period - 1 {
+                        "full_attention"
+                    } else {
+                        "sliding_attention"
+                    };
+                    ensure!(kind == expected, "{}: layer {i} mismatch", self.id);
+                }
+            }
             LayerSchedule::LinearAndFull { period, recurrent } => {
+                let types = c["layer_types"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("missing layer layout"))?;
+                ensure!(types.len() as u64 == self.num_hidden_layers, "{}: layer count mismatch", self.id);
                 for (key, expected) in [
                     ("linear_num_key_heads", recurrent.linear_num_key_heads),
                     ("linear_num_value_heads", recurrent.linear_num_value_heads),
@@ -280,6 +348,29 @@ impl ModelSpec {
                         "linear_attention"
                     };
                     ensure!(kind == expected, "{}: layer {i} mismatch", self.id);
+                }
+            }
+            LayerSchedule::HybridPattern { pattern, recurrent } => {
+                ensure!(
+                    c["hybrid_layer_pattern"].as_str() == Some(pattern),
+                    "{}: hybrid_layer_pattern mismatch",
+                    self.id
+                );
+                ensure!(
+                    pattern.len() as u64 == self.num_hidden_layers,
+                    "{}: pattern length mismatch",
+                    self.id
+                );
+                let gdp = &c["gdp"];
+                for (hf_key, gdp_key, expected) in [
+                    ("linear_num_key_heads", "n_qk_heads", recurrent.linear_num_key_heads),
+                    ("linear_num_value_heads", "n_v_heads", recurrent.linear_num_value_heads),
+                    ("linear_key_head_dim", "qk_head_dim", recurrent.linear_key_head_dim),
+                    ("linear_value_head_dim", "v_head_dim", recurrent.linear_value_head_dim),
+                    ("linear_conv_kernel_dim", "conv_kernel_size", recurrent.linear_conv_kernel_dim),
+                ] {
+                    let actual = gdp[gdp_key].as_u64().or_else(|| c[hf_key].as_u64());
+                    ensure!(actual == Some(expected), "{}: {gdp_key} mismatch", self.id);
                 }
             }
         }
@@ -320,12 +411,57 @@ impl ModelSpec {
                     self.id
                 );
             }
+            RopeSpec::PerLayerNoPe {
+                rope_type,
+                theta,
+                period,
+            } => {
+                ensure!(
+                    c["rope_parameters"]["rope_type"] == rope_type
+                        && c["rope_parameters"]["rope_theta"].as_f64() == Some(theta),
+                    "{}: position implementation mismatch",
+                    self.id
+                );
+                let thetas = c["layer_rope_theta"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("{}: missing layer_rope_theta", self.id))?;
+                ensure!(
+                    thetas.len() as u64 == self.num_hidden_layers,
+                    "{}: layer_rope_theta length mismatch",
+                    self.id
+                );
+                for (i, v) in thetas.iter().enumerate() {
+                    let expected = if (i as u64) % period == period - 1 {
+                        0.0
+                    } else {
+                        theta
+                    };
+                    ensure!(
+                        v.as_f64() == Some(expected),
+                        "{}: layer_rope_theta[{i}] mismatch",
+                        self.id
+                    );
+                }
+            }
+            RopeSpec::NoPe { rope_theta } => {
+                let actual_theta = c["rope_theta"]
+                    .as_f64()
+                    .or_else(|| c["rope_parameters"]["rope_theta"].as_f64());
+                ensure!(
+                    c["nope"] == "nope" && actual_theta == Some(rope_theta),
+                    "{}: position implementation mismatch",
+                    self.id
+                );
+            }
         }
         Ok(())
     }
 
     fn describe(&self) -> Value {
-        let recurrent = matches!(self.schedule, LayerSchedule::LinearAndFull { .. });
+        let recurrent = matches!(
+            self.schedule,
+            LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
+        );
         let (capture_rpc, capture_argument, prefix_renderer) = match self.prefix {
             PrefixProtocol::StockAttention => ("aimee_attention_capture_begin", "text", "stock"),
             PrefixProtocol::ClosedSystemPrefix { .. } => {
@@ -381,9 +517,14 @@ impl ModelSpec {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("missing segments"))?;
         let expected_layers = match self.schedule {
-            LayerSchedule::SlidingAndFull { .. } => self.num_hidden_layers as usize,
+            LayerSchedule::SlidingAndFull { .. } | LayerSchedule::SlidingAndFullUniform { .. } => {
+                self.num_hidden_layers as usize
+            }
             LayerSchedule::LinearAndFull { period, .. } => {
                 (self.num_hidden_layers / period) as usize
+            }
+            LayerSchedule::HybridPattern { pattern, .. } => {
+                pattern.bytes().filter(|&b| b == b'*').count()
             }
         };
         ensure!(segments.len() == expected_layers * 2, "incomplete {} memory", self.id);
@@ -421,8 +562,18 @@ impl ModelSpec {
                     let width = if global { global_head_dim } else { self.head_dim };
                     (heads, width)
                 }
+                LayerSchedule::SlidingAndFullUniform { .. } => {
+                    (self.num_key_value_heads, self.head_dim)
+                }
                 LayerSchedule::LinearAndFull { period, .. } => {
                     ensure!(layer % period == period - 1, "invalid attention layer");
+                    (self.num_key_value_heads, self.head_dim)
+                }
+                LayerSchedule::HybridPattern { pattern, .. } => {
+                    ensure!(
+                        pattern.as_bytes().get(layer as usize) == Some(&b'*'),
+                        "invalid attention layer"
+                    );
                     (self.num_key_value_heads, self.head_dim)
                 }
             };
@@ -447,8 +598,18 @@ impl ModelSpec {
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing model root"))?,
         );
-        let config = std::fs::read(root.join("config.json"))?;
-        let tokenizer = std::fs::read(root.join("tokenizer.json"))?;
+        let config_path = if root.join("config.json").is_file() {
+            root.join("config.json")
+        } else {
+            root.join("params.json")
+        };
+        let tokenizer_path = if root.join("tokenizer.json").is_file() {
+            root.join("tokenizer.json")
+        } else {
+            root.join("tekken.json")
+        };
+        let config = std::fs::read(config_path)?;
+        let tokenizer = std::fs::read(tokenizer_path)?;
         ensure!(
             profile["adapter"] == self.id && profile["positioning"] == "native-prefix-absolute-v1",
             "wrong dedicated publication for {}",
@@ -523,13 +684,13 @@ impl ModelSpec {
     fn handle_recurrent_layout(
         &self,
         input: &Value,
-        period: u64,
+        linear_layers: usize,
+        is_linear_layer: impl Fn(u64) -> bool,
         recurrent: &RecurrentSpec,
     ) -> Result<Value> {
         let layouts = input["layouts"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("missing recurrent layouts"))?;
-        let linear_layers = (self.num_hidden_layers - self.num_hidden_layers / period) as usize;
         ensure!(layouts.len() == linear_layers * 2, "incomplete recurrent prefix");
         let mut seen = BTreeSet::new();
         let mut end = 0u64;
@@ -540,7 +701,7 @@ impl ModelSpec {
             let part = layout["part"].as_str().unwrap_or("");
             ensure!(
                 layer < self.num_hidden_layers
-                    && layer % period != period - 1
+                    && is_linear_layer(layer)
                     && seen.insert((layer, part.to_string())),
                 "invalid recurrent layer"
             );
@@ -624,14 +785,40 @@ impl ModelSpec {
             },
             Some("recurrent_layout") => match self.schedule {
                 LayerSchedule::LinearAndFull { period, recurrent } => {
-                    self.handle_recurrent_layout(input, period, &recurrent)
+                    let linear_layers =
+                        (self.num_hidden_layers - self.num_hidden_layers / period) as usize;
+                    self.handle_recurrent_layout(
+                        input,
+                        linear_layers,
+                        |layer| layer % period != period - 1,
+                        &recurrent,
+                    )
+                }
+                LayerSchedule::HybridPattern { pattern, recurrent } => {
+                    let linear_layers = pattern.bytes().filter(|&b| b == b'M').count();
+                    self.handle_recurrent_layout(
+                        input,
+                        linear_layers,
+                        |layer| pattern.as_bytes().get(layer as usize) == Some(&b'M'),
+                        &recurrent,
+                    )
                 }
                 _ => anyhow::bail!("unsupported {} operation", self.id),
             },
-            Some("seed_needed") if matches!(self.schedule, LayerSchedule::LinearAndFull { .. }) => {
+            Some("seed_needed")
+                if matches!(
+                    self.schedule,
+                    LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
+                ) =>
+            {
                 Self::handle_seed_needed(input)
             }
-            Some("seed_plan") if matches!(self.schedule, LayerSchedule::LinearAndFull { .. }) => {
+            Some("seed_plan")
+                if matches!(
+                    self.schedule,
+                    LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
+                ) =>
+            {
                 Self::handle_seed_plan(input)
             }
             _ => anyhow::bail!("unsupported {} operation", self.id),

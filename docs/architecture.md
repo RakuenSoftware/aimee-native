@@ -255,11 +255,12 @@ sequenceDiagram
 ```
 
 In vLLM plugins, `build_prepared_facts` places trimmed `instructions` first
-followed by authorized records, capped at **32** items. Gemma4 adapters encode
-memory at ordinary positions and shift live conversation positions after the
-memory prefix. Hybrid Qwen adapters (`enable_hybrid_native: true`) capture
-attention KV, convolution history, and FP32 recurrent state together, bound to
-a `model_revision` and `native_system_context`.
+followed by authorized records, capped at **32** items. Attention-only adapters
+(Gemma4 and Muse Glimmer 1.5) encode memory at ordinary positions and shift
+live conversation positions after the memory prefix. Hybrid adapters (Qwen 3.8,
+Qwen4, and NemoChonk Nano) capture attention KV, convolution history, and FP32
+recurrent state together, bound to a `model_revision` and
+`native_system_context`.
 
 ## Authority failure behavior by deployment path
 
