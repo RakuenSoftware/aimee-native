@@ -2,8 +2,42 @@
 
 End users do not need a Go toolchain or an Aimee source checkout. For
 production setup, follow [Installation](install.md). This guide is for
-contributors building from source, running CPU and GPU test suites, or
-packaging vLLM model wheels.
+contributors building from source, running CPU and GPU test suites, extending
+engines or model dialects, or packaging vLLM model wheels.
+
+## Repository component map
+
+```mermaid
+flowchart TB
+  subgraph Launcher["distribution/launcher/ (Rust crate)"]
+    Bin["aimee-native + aimee-model-client"]
+    Eng["engine/ (http_bridge, radiance, llamacpp, prefix_cache, vllm)"]
+    Tools["native_tools.rs (5 dialects, hybrid loop, ReadResultCache, telemetry)"]
+    Auth["thin_client.rs + primitive.rs + model_broker.rs"]
+    Bin --> Eng
+    Eng --> Tools
+    Eng --> Auth
+  end
+
+  subgraph Core["src/ (Root Rust crate)"]
+    Adapters["model_adapters/ (6 dedicated ABI adapters)"]
+    Store["native_store, compact_memory, vllm_runtime"]
+    Adapters --> Store
+  end
+
+  subgraph PyVllm["distribution/vllm/ (Python runtime)"]
+    RT["aimee_native_runtime (engines.py, admission, worker, preparation)"]
+    Wheels["distribution/release/build-model-plugins.py -> 6 model wheels + runtime wheel"]
+    RT --> Wheels
+    Core -->|"libaimee_native.so per adapter"| Wheels
+    Launcher -->|"aimee-model-client binary"| Wheels
+  end
+
+  subgraph Research["Research-only (separate from enrolled serving)"]
+    Go["cmd/ + memory/sparse/ (Go 1.26.7 + pinned historical Aimee commit)"]
+    PyRef["integrations/qwen_aimee/ + benchmarks/"]
+  end
+```
 
 ## Toolchain
 
@@ -22,16 +56,29 @@ These commands match `.github/workflows/ci.yml`:
 
 ```sh
 cargo test --locked --no-default-features
+
+for f in adapter-gemma4-e2b adapter-gemma4-e4b adapter-gemma4-12b \
+         adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b; do
+  cargo check --locked --lib --no-default-features --features "vllm-client,$f"
+done
+
 cargo test --manifest-path distribution/launcher/Cargo.toml --locked --features model-plugin-client
+cargo clippy --manifest-path distribution/launcher/Cargo.toml --locked --all-targets --features model-plugin-client -- -D warnings
+
 python3 -m unittest discover -s distribution/release -p 'test_*.py' -v
+PYTHONPATH=distribution/vllm:distribution/release python3 -m unittest -v \
+  distribution/vllm/tests/test_engines.py \
+  distribution/vllm/tests/test_selection.py \
+  distribution/vllm/tests/test_cli.py
 python3 scripts/validation/docs.py
 ```
 
-To run only the multi-engine HTTP bridge tests (`radiance`, `llamacpp`,
-`prefix_cache`):
+To run focused launcher tests for the multi-engine HTTP bridges (`radiance`,
+`llamacpp`, `prefix_cache`, `http_bridge`) or the Native CLI tool subsystem:
 
 ```sh
 cargo test --manifest-path distribution/launcher/Cargo.toml --locked engine
+cargo test --manifest-path distribution/launcher/Cargo.toml --locked native_tools
 ```
 
 ### Complete CPU structural suite and Go research tools
@@ -50,7 +97,7 @@ bash scripts/validation/cpu.sh
 
 `prepare-research-dependency.py` extracts only `server-go` into
 `.local/aimee-research-ad3585ac` and records the commit marker. `cpu.sh` runs
-Rust runtime and launcher tests, builds all six Go commands and the fixture
+Rust runtime and launcher tests, builds all **6** Go commands and the fixture
 issuer, runs Go race tests, and executes the Python adapter, packaging, and
 disposable mTLS suites.
 
@@ -67,7 +114,7 @@ python3 scripts/validation/bridge-cpu.py \
 ```
 
 CPU fixture checks do not qualify a GPU runtime. Inside the qualified GPU and
-vLLM 0.30.0 environment, run the GPU bridge gate (which fails if any test
+vLLM **0.30.0** environment, run the GPU bridge gate (which fails if any test
 skips) and the installed-library kernel check:
 
 ```sh
@@ -94,11 +141,34 @@ production serving always runs through a dedicated installed model wheel. For
 the separate standalone Rust Qwen/libtorch research server, see
 [Rust runtime](rust-runtime.md).
 
+## Adding an inference engine or model dialect
+
+Shared engine and dialect abstractions keep backend code out of individual
+model plugins:
+
+- **Automatic prefix-caching engine (Rust):** Add a `PrefixCacheProfile`
+  constant in `distribution/launcher/src/engine/prefix_cache.rs` and wire a
+  `ProxyEngineCommand` variant in `engine/mod.rs`. Both `aimee-native` and
+  `aimee-model-client` pick up the new subcommand automatically.
+- **Custom HTTP-bridged engine (Rust):** Implement `InferenceEngine` and
+  `BridgeBackend` in `distribution/launcher/src/engine/<name>.rs`, reusing
+  `serve_bridge`, `ModelBankLru`, `compute_static_bank_identity`, and
+  `attach_ephemeral_slot2_tail`.
+- **Python plugin registry:** Subclass `EngineClient` (or `BridgeEngineClient`
+  / `PrefixCacheEngineClient`) in `distribution/vllm/aimee_vllm/engines.py` and
+  register it with `register_engine`.
+- **New model tool dialect:** Add a variant to `ModelToolDialect` in
+  `distribution/launcher/src/native_tools.rs`, update `detect_dialect`,
+  `render_tool_bank_for_model`, `parse_raw_native_cli_calls`,
+  `attach_triggered_grammar`, `strip_completed_think`, and
+  `LoopPolicy::default` stop tokens, then add the adapter ID to
+  `SUPPORTED_MODELS` in `engine/mod.rs`.
+
 ## Build the six vLLM model wheels
 
-Build in a clean Python 3.12 environment with Cython, setuptools, wheel, and
-Python C headers. No model weights are required. The output directory must not
-exist beforehand.
+Build in a clean Python **3.12** environment with Cython, setuptools, wheel,
+and Python C headers. No model weights are required. The output directory must
+not exist beforehand.
 
 ```sh
 python3 -m pip install 'setuptools>=77,<81' wheel Cython build
@@ -106,13 +176,13 @@ python3 distribution/release/build-model-plugins.py \
   --output /absolute/path/to/new-build --version 0.3.4.dev0
 ```
 
-This emits all six model wheels (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
+This emits all **6** model wheels (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
 `gemma4-26b`, `qwen3-8-27b`, `qwen4-35b-a3b`) and `aimee-native-runtime` with
-AGPL-3.0-only metadata, independent namespaces, and dedicated Rust adapter
+`AGPL-3.0-only` metadata, independent namespaces, and dedicated Rust adapter
 libraries.
 
 Finalize with the reviewed `vllm-gguf-plugin` wheel and exact third-party
-notice bundle, then audit all six models explicitly:
+notice bundle, then audit all **6** models explicitly:
 
 ```sh
 python3 distribution/release/finalize-model-plugins.py \

@@ -2,20 +2,41 @@
 
 This guide covers configuring, running, and troubleshooting the dedicated vLLM
 model plugins after you have enrolled the host and installed release **v0.3.4**
-(or built all six plugins from source). If you have not installed the wheels
+(or built all **6** plugins from source). If you have not installed the wheels
 yet, start with [Installation](install.md).
 
-One serving process binds one model plugin. All six packages share
-`aimee-native-runtime`, but model weights, native-bank checkpoints, precision,
-and position protocols must match exactly. Matching layer dimensions do not make
-a different checkpoint compatible.
+One serving process binds one model plugin. All **6** packages share
+`aimee-native-runtime`, while model weights, native-bank checkpoints,
+precision, and position protocols must match exactly. Matching layer dimensions
+do not make a different checkpoint compatible.
+
+## Startup and authority lifecycle
+
+Unlike the multi-engine HTTP bridges, vLLM plugins strictly fail closed on
+Aimee outage, denial, or enrollment drift:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Paused: Process starts (GET /health = 503, control.sock = paused)
+  Paused --> Selecting: First authenticated canary POST /v1/chat/completions
+  Selecting --> Active: Warm receipt matches + Aimee recheck passes
+  Selecting --> Preparing: Cold or changed working set
+  Preparing --> Active: withdraw, prepare, recheck, catalog refresh, recheck
+  Preparing --> Paused: Authority error or budget failure (HTTP 503, withdraw)
+  Selecting --> Paused: Aimee unreachable, denied, or recipient changed (HTTP 503)
+  Active --> Selecting: Every subsequent turn rechecks Aimee over mTLS
+  Active --> [*]: Supervisor shutdown
+```
+
+See [Architecture: vLLM plugin selection and preparation lifecycle](architecture.md#vllm-plugin-selection-and-preparation-lifecycle)
+for the socket-level sequence diagram.
 
 ## Write `serving.json`
 
 Create a private `serving.json` for your model instance. Replace the model
 directory, GGUF path, profile, and 64-character lowercase SHA-256 (computed
 with `sha256sum /models/model.gguf`) with your local checkpoint values. The
-managed launcher fills the recipient identity, adapter library, catalogue, and
+managed launcher fills the recipient identity, adapter library, catalog, and
 private socket bindings automatically.
 
 ```json
@@ -78,7 +99,7 @@ instance-owned state under `--root`.
 | `device_memory_budget` | Native-bank GPU admission cap (managed default **512 MiB**) |
 | `disk_budget` | Prepared-cache disk cap (default **16 GiB**; must fit the host reservation) |
 | `memory_store` / `--store` | Aimee store scope (`user`, `kb`, or `all`; current source default `all`) |
-| `max_memory_tokens` / `--limit-tokens` | Token budget requested from Aimee (**64** to **8192**) |
+| `max_memory_tokens` / `--limit-tokens` | Token budget requested from Aimee (**64** to **8192**; default **1,024**) |
 | `native_system_context` | Startup system context captured with the native bank; Qwen hybrid requests must match it |
 | `gpu_memory_utilization` | vLLM engine reservation target for weights and KV cache, separate from native-bank budgets and not a hard process-memory cap |
 
@@ -118,7 +139,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
 
 Use the model alias advertised by vLLM if you configured one.
 
-### Startup and authority lifecycle
+### Runtime rules
 
 - **Send a canary request before expecting `GET /health` 200.** Startup
   admission starts withdrawn, so `GET /health` returns **503** until the first
@@ -131,7 +152,7 @@ Use the model alias advertised by vLLM if you configured one.
   still rechecks Aimee before serving.
 - **Failures close rather than serve stale state.** Empty selection falls back
   to ordinary text-only model behavior. An unavailable or denied Aimee response
-  refuses the request instead of reusing an old bank.
+  refuses the request (**HTTP 503**) instead of reusing an old bank.
 - **Qwen hybrid requests must include `native_system_context`.** Supply the
   configured nonempty `native_system_context` as the first `system` message on
   every Qwen hybrid request; the runtime verifies it and strips that already
