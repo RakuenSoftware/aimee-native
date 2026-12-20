@@ -36,7 +36,11 @@ class PrefixCapture(CaptureSession):
             raise ValueError('capture destination must be new')
         self.attention, self.recurrent, self.hooks = {}, {}, []
         self.request = None
-        c = json.loads((Path(config['model'])/'config.json').read_bytes())
+        root = Path(config['model'])
+        cfg_path = root / 'config.json'
+        if not cfg_path.is_file() and (root / 'params.json').is_file():
+            cfg_path = root / 'params.json'
+        c = json.loads(cfg_path.read_bytes())
         if profile and profile['quantization']=='gguf' and c.get('quantization_config'):
             raise RuntimeError('GGUF capture requires an unquantized HF configuration')
         self.architecture = c.get('text_config', c)
@@ -69,19 +73,25 @@ class PrefixCapture(CaptureSession):
 
     def finish(self):
         c = self.architecture
-        full = {i for i, kind in enumerate(c['layer_types']) if kind == 'full_attention'}
-        linear = {i for i, kind in enumerate(c['layer_types']) if kind == 'linear_attention'}
+        if 'hybrid_layer_pattern' in c:
+            pat = c['hybrid_layer_pattern']
+            full = {i for i, ch in enumerate(pat) if ch == '*'}
+            linear = {i for i, ch in enumerate(pat) if ch == 'M'}
+        else:
+            full = {i for i, kind in enumerate(c['layer_types']) if kind == 'full_attention'}
+            linear = {i for i, kind in enumerate(c['layer_types']) if kind == 'linear_attention'}
+        kv_heads = c.get('num_key_value_heads', c.get('n_kv_heads'))
         if set(self.attention) != full or set(self.recurrent) != linear:
             raise RuntimeError('incomplete captured layer coverage')
         data = bytearray();segments = []
         for layer in sorted(full):
             for value, chunks in enumerate(self.attention[layer]):
                 tensor = torch.cat(chunks)
-                if list(tensor.shape) != [len(self.tokens), c['num_key_value_heads'], c['head_dim']]:
+                if list(tensor.shape) != [len(self.tokens), kv_heads, c['head_dim']]:
                     raise RuntimeError('incomplete captured attention geometry')
                 tensor = tensor.transpose(0, 1).contiguous()
                 data.extend(raw_tensor(tensor))
-                segments.append({'layer': layer, 'value': bool(value), 'heads': c['num_key_value_heads'],
+                segments.append({'layer': layer, 'value': bool(value), 'heads': kv_heads,
                                  'width': c['head_dim'], 'positions': len(self.tokens)})
         recurrent = bytearray();layouts = []
         for layer in sorted(linear):
@@ -92,7 +102,8 @@ class PrefixCapture(CaptureSession):
                                 'offset': len(recurrent), 'bytes': len(raw)})
                 recurrent.extend(raw)
         digest = lambda raw: hashlib.sha256(raw).hexdigest()
-        root = Path(self.config['model']);config = (root/'config.json').read_bytes();tokenizer = (root/'tokenizer.json').read_bytes()
+        from .hybrid import _read_model_config_and_tokenizer
+        root = Path(self.config['model']);config,tokenizer = _read_model_config_and_tokenizer(root)
         profile = runtime_profile(self.config)
         model = model_identity(config, tokenizer, self.config['model_revision'], profile)
         key = digest(b'engine-prefix-v1\0'+model.encode()+json.dumps(self.tokens).encode())

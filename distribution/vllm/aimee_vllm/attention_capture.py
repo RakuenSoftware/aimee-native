@@ -34,7 +34,7 @@ class AttentionPrefixCapture(CaptureSession):
         from .model_adapter import ModelAdapter
         self.adapter = ModelAdapter(config)
         if self.adapter.description["recurrent"]:
-            raise RuntimeError("Gemma capture requires its dedicated Gemma adapter")
+            raise RuntimeError("attention-only capture requires an attention-only model adapter")
         self.config, self.runner = config, runner
         self.architecture = c.get("text_config", c)
         self.tokens, self.context = list(tokens), text

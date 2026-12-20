@@ -71,7 +71,10 @@ fn main() -> Result<()> {
     ensure!(contract.is_absolute(), "plugin contract must be absolute");
     let binding: PluginBinding = serde_json::from_slice(&fs::read(&contract)?)?;
     ensure!(
-        native::component(&binding.adapter) && !binding.adapter.contains('.'),
+        native::component(&binding.adapter)
+            && !binding.adapter.contains("..")
+            && !binding.adapter.starts_with('.')
+            && !binding.adapter.ends_with('.'),
         "invalid adapter binding"
     );
     ensure!(

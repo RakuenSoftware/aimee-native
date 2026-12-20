@@ -61,7 +61,7 @@ def finalize(wheels,dependency,output,build_tag='2',notices=None,models=tuple(MO
         else:
             reports.append(entry)
     assert len(reports)==len(models)
-    assert {entry["wheel"].split("-")[0] for entry in reports} == {"aimee_"+name.replace("-","_") for name in models}
+    assert {entry["wheel"].split("-")[0] for entry in reports} == {MODELS[name] for name in models}
     report={'status':'passed','scope':__doc__,'plugins':reports,'shared_runtime':shared_runtime,'gguf_dependency':{'file':dependency.name,'sha256':hashlib.sha256(dependency_bytes).hexdigest(),'bytes':len(dependency_bytes)}}
     (output/'finalization.json').write_text(json.dumps(report,indent=2)+'\n')
 

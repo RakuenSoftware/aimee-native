@@ -48,9 +48,9 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 | Gemma4 12B | `gemma4-12b` | `Gemma4` | Supported | `aimee-gemma4-12b` (in `v0.3.4` wheels) |
 | Gemma4 26B A4B | `gemma4-26b` | `Gemma4` | Supported | `aimee-gemma4-26b` (in `v0.3.4` wheels) |
 | Qwen 3.8 27B | `qwen3-8-27b` | `QwenXml` | Supported | `aimee-qwen3-8-27b` (in `v0.3.4` wheels) |
-| Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+** | `aimee-qwen4-35b-a3b` (source build only) |
-| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+** | Not packaged |
-| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+** | Not packaged |
+| Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+** | `aimee-qwen4-35b-a3b` (source build) |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+** | `aimee-muse-glimmer-1-5-30b` (source build) |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+** | `aimee-nemochonk-nano-95b` (source build) |
 
 Start with [Installation](docs/install.md) for setup on any engine. Every
 engine requires an enrolled

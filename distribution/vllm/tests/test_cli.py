@@ -118,17 +118,32 @@ class CliTests(unittest.TestCase):
             _,env=command(path)
             self.assertEqual(env['VLLM_USE_V2_MODEL_RUNNER'],'1')
 
-    def test_all_six_supported_model_adapters_are_accepted(self):
+    def test_all_eight_supported_model_adapters_are_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=pathlib.Path(tmp)/'serving.json'
-            for adapter in ('gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b','qwen3-8-27b','qwen4-35b-a3b'):
+            for adapter in (
+                'gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b',
+                'qwen3-8-27b','qwen4-35b-a3b','muse-glimmer-1.5-30b','nemochonk-nano-95b',
+            ):
                 cfg={'adapter':adapter,'model':'/models/'+adapter,'library':'/lib/native.so',
                      'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024}
-                if adapter.startswith('qwen'):
+                if adapter.startswith(('qwen', 'nemochonk')):
                     cfg.update({'enable_hybrid_native':True,'model_revision':'a'*40})
                 path.write_text(json.dumps(cfg))
                 args,_=command(path)
                 self.assertEqual(args[:3],['vllm','serve','/models/'+adapter])
+            mistral_dir = pathlib.Path(tmp) / 'nemochonk-ckpt'
+            mistral_dir.mkdir()
+            (mistral_dir / 'params.json').write_text('{}')
+            path.write_text(json.dumps({
+                'adapter':'nemochonk-nano-95b','model':str(mistral_dir),'library':'/lib/native.so',
+                'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024,
+                'enable_hybrid_native':True,'model_revision':'a'*40,
+            }))
+            args,_=command(path)
+            self.assertIn('--config-format', args)
+            self.assertEqual(args[args.index('--config-format')+1], 'mistral')
+            self.assertEqual(args[args.index('--tokenizer-mode')+1], 'mistral')
             path.write_text(json.dumps({'adapter':'unknown-model','model':'/models/x','library':'/lib/native.so',
                                         'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024}))
             with self.assertRaisesRegex(ValueError,'dedicated model plugin'):

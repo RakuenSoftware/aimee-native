@@ -3,7 +3,9 @@ const SELECTED_ADAPTER_COUNT: usize = cfg!(feature = "adapter-gemma4-12b") as us
     + cfg!(feature = "adapter-qwen3-8-27b") as usize
     + cfg!(feature = "adapter-qwen4-35b-a3b") as usize
     + cfg!(feature = "adapter-gemma4-e2b") as usize
-    + cfg!(feature = "adapter-gemma4-e4b") as usize;
+    + cfg!(feature = "adapter-gemma4-e4b") as usize
+    + cfg!(feature = "adapter-muse-glimmer-1-5-30b") as usize
+    + cfg!(feature = "adapter-nemochonk-nano-95b") as usize;
 #[allow(clippy::absurd_extreme_comparisons)]
 const _: () = assert!(
     SELECTED_ADAPTER_COUNT <= 1,
@@ -14,19 +16,24 @@ mod abi;
 pub mod base;
 mod publication;
 
-#[cfg(any(feature="adapter-gemma4-12b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-gemma4-12b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 pub mod gemma4_12b;
-#[cfg(any(feature="adapter-gemma4-26b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-gemma4-26b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 pub mod gemma4_26b;
-#[cfg(any(feature="adapter-qwen3-8-27b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-qwen3-8-27b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 pub mod qwen3_8_27b;
-#[cfg(any(feature="adapter-qwen4-35b-a3b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-qwen4-35b-a3b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 pub mod qwen4_35b_a3b;
-#[cfg(any(feature="adapter-gemma4-e2b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-gemma4-e2b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 pub mod gemma4_e2b;
-#[cfg(any(feature="adapter-gemma4-e4b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-gemma4-e4b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 pub mod gemma4_e4b;
-#[cfg(all(test,not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b"))))]
+#[cfg(any(feature="adapter-muse-glimmer-1-5-30b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
+pub mod muse_glimmer_1_5_30b;
+#[cfg(any(feature="adapter-nemochonk-nano-95b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
+pub mod nemochonk_nano_95b;
+
+#[cfg(all(test,not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b"))))]
 mod tests {
     use super::*;
     use serde_json::{Value,json};
@@ -45,13 +52,42 @@ mod tests {
     }
     #[test]
     fn each_adapter_accepts_only_its_model() {
-        let models=[config("gemma4-12b"),config("gemma4-26b"),config("qwen3-8-27b"),config("qwen4-35b-a3b"),config("gemma4-e2b"),config("gemma4-e4b")];
-        let validators:[fn(&Value)->anyhow::Result<()>;6]=[gemma4_12b::validate,gemma4_26b::validate,qwen3_8_27b::validate,qwen4_35b_a3b::validate,gemma4_e2b::validate,gemma4_e4b::validate];
-        for (i,validate) in validators.iter().enumerate() { for (j,c) in models.iter().enumerate() { assert_eq!(validate(c).is_ok(),i==j); } }
+        let models=[
+            config("gemma4-12b"),
+            config("gemma4-26b"),
+            config("qwen3-8-27b"),
+            config("qwen4-35b-a3b"),
+            config("gemma4-e2b"),
+            config("gemma4-e4b"),
+            config("muse-glimmer-1.5-30b"),
+            config("nemochonk-nano-95b"),
+        ];
+        let validators:[fn(&Value)->anyhow::Result<()>;8]=[
+            gemma4_12b::validate,
+            gemma4_26b::validate,
+            qwen3_8_27b::validate,
+            qwen4_35b_a3b::validate,
+            gemma4_e2b::validate,
+            gemma4_e4b::validate,
+            muse_glimmer_1_5_30b::validate,
+            nemochonk_nano_95b::validate,
+        ];
+        for (i,validate) in validators.iter().enumerate() {
+            for (j,c) in models.iter().enumerate() {
+                assert_eq!(validate(c).is_ok(),i==j,"validator {i} vs model {j}");
+            }
+        }
     }
     #[test]
     fn each_adapter_maps_prefill_decode_and_mixed_requests_without_mutation() {
-        for (name,request) in [("gemma4-12b",gemma4_12b::request as fn(&Value)->anyhow::Result<Value>),("gemma4-26b",gemma4_26b::request),("qwen3-8-27b",qwen3_8_27b::request),("qwen4-35b-a3b",qwen4_35b_a3b::request)] {
+        for (name,request) in [
+            ("gemma4-12b",gemma4_12b::request as fn(&Value)->anyhow::Result<Value>),
+            ("gemma4-26b",gemma4_26b::request),
+            ("qwen3-8-27b",qwen3_8_27b::request),
+            ("qwen4-35b-a3b",qwen4_35b_a3b::request),
+            ("muse-glimmer-1.5-30b",muse_glimmer_1_5_30b::request),
+            ("nemochonk-nano-95b",nemochonk_nano_95b::request),
+        ] {
             let input=json!({"config":config(name),"op":"positions","positions":[[0,1,40,41,42]],"ranges":[[0,2,82],[2,5,0]]});
             assert_eq!(request(&input).unwrap(),json!([[82,83,40,41,42]]));
             assert_eq!(input["positions"],json!([[0,1,40,41,42]]));
@@ -73,6 +109,68 @@ mod tests {
             let mut invalid=input.clone();invalid["segments"].as_array_mut().unwrap().pop();assert!(request(&invalid).is_err());
             let mut invalid=input.clone();invalid["segments"][1]=invalid["segments"][0].clone();assert!(request(&invalid).is_err());
         }
+    }
+    #[test]
+    fn muse_glimmer_geometry_and_profile_validate_strictly() {
+        let cfg = config("muse-glimmer-1.5-30b");
+        let desc = muse_glimmer_1_5_30b::request(&json!({"config":cfg,"op":"describe"})).unwrap();
+        assert_eq!(desc["adapter"], "muse-glimmer-1.5-30b");
+        assert_eq!(desc["recurrent"], false);
+        assert_eq!(desc["layers"], 52);
+        let segments: Vec<_> = (0..52u64)
+            .flat_map(|i| [false, true].map(move |value| json!({"layer":i,"value":value,"heads":2,"width":128,"positions":82})))
+            .collect();
+        let input = json!({"config":cfg,"op":"segments","positions":82,"segments":segments});
+        muse_glimmer_1_5_30b::request(&input).unwrap();
+        let mut bad_heads = input.clone();
+        bad_heads["segments"][0]["heads"] = json!(4);
+        assert!(muse_glimmer_1_5_30b::request(&bad_heads).is_err());
+        let mut bad_rope = cfg.clone();
+        bad_rope["text_config"]["layer_rope_theta"][3] = json!(500000.0);
+        assert!(muse_glimmer_1_5_30b::validate(&bad_rope).is_err());
+        // Attention-only Muse Glimmer rejects recurrent seed_plan op.
+        assert!(muse_glimmer_1_5_30b::request(&json!({"config":cfg,"op":"seed_plan","requests":[],"capacity":4})).is_err());
+    }
+    #[test]
+    fn nemochonk_prefix_attention_and_gdp_recurrent_layout_validate_strictly() {
+        let cfg = config("nemochonk-nano-95b");
+        let desc = nemochonk_nano_95b::request(&json!({"config":cfg,"op":"describe"})).unwrap();
+        assert_eq!(desc["adapter"], "nemochonk-nano-95b");
+        assert_eq!(desc["recurrent"], true);
+        assert_eq!(desc["layers"], 72);
+        let mut input = json!({"config":cfg,"op":"render_prefix","context":"  Instructions.  ","facts":["Approved fact."]});
+        let prefix = nemochonk_nano_95b::request(&input).unwrap()["text"].as_str().unwrap().to_owned();
+        assert_eq!(prefix, "[SYSTEM_PROMPT]Instructions.\n\nAuthoritative memory:\nApproved fact.[/SYSTEM_PROMPT]");
+        input["op"] = json!("validate_prefix_text");
+        input["text"] = json!(prefix);
+        nemochonk_nano_95b::request(&input).unwrap();
+
+        let pat = nemochonk_nano_95b::NEMOCHONK_NANO_PATTERN;
+        let segments: Vec<_> = pat.bytes().enumerate()
+            .filter(|&(_, b)| b == b'*')
+            .flat_map(|(i, _)| [false, true].map(move |value| json!({"layer":i,"value":value,"heads":1,"width":256,"positions":82})))
+            .collect();
+        assert_eq!(segments.len(), 16);
+        nemochonk_nano_95b::request(&json!({"config":cfg,"op":"segments","positions":82,"segments":segments})).unwrap();
+
+        let mut layouts = Vec::new();
+        let mut offset = 0u64;
+        for (layer, b) in pat.bytes().enumerate() {
+            if b != b'M' { continue; }
+            layouts.push(json!({"layer":layer,"part":"conv","dtype":"bf16","shape":[1,7680,4],"bytes":61440,"offset":offset}));
+            offset += 61440;
+            layouts.push(json!({"layer":layer,"part":"recurrent","dtype":"f32","shape":[1,24,128,64],"bytes":786432,"offset":offset}));
+            offset += 786432;
+        }
+        assert_eq!(layouts.len(), 64);
+        nemochonk_nano_95b::request(&json!({"config":cfg,"op":"recurrent_layout","layouts":layouts,"bytes":offset})).unwrap();
+        let mut bad = layouts.clone();
+        bad.pop();
+        assert!(nemochonk_nano_95b::request(&json!({"config":cfg,"op":"recurrent_layout","layouts":bad,"bytes":offset})).is_err());
+
+        let rows = json!([[false, 0, 3], [true, 0, 1], [true, 40, 2]]);
+        assert_eq!(nemochonk_nano_95b::request(&json!({"config":cfg,"op":"seed_needed","requests":rows})).unwrap(), json!(true));
+        assert_eq!(nemochonk_nano_95b::request(&json!({"config":cfg,"op":"seed_plan","requests":rows,"capacity":4})).unwrap(), json!([1]));
     }
     #[test]
     fn qwen4_prefix_and_recurrent_layout_validate_strictly() {
@@ -104,7 +202,7 @@ mod tests {
     }
     #[test]
     fn small_adapters_reject_all_other_models_and_changed_architecture() {
-        let names=["gemma4-12b","gemma4-26b","qwen3-8-27b","gemma4-e2b","gemma4-e4b"];
+        let names=["gemma4-12b","gemma4-26b","qwen3-8-27b","qwen4-35b-a3b","gemma4-e2b","gemma4-e4b","muse-glimmer-1.5-30b","nemochonk-nano-95b"];
         for (target,validate) in [("gemma4-e2b",gemma4_e2b::validate as fn(&Value)->anyhow::Result<()>),("gemma4-e4b",gemma4_e4b::validate)] {
             for name in names { assert_eq!(validate(&config(name)).is_ok(),name==target,"{target} admitted {name}"); }
             for key in ["num_kv_shared_layers","hidden_size_per_layer_input","sliding_window","num_key_value_heads"] {
@@ -170,10 +268,11 @@ mod tests {
     }
 
     #[test]
-    fn qwen_hybrid_seed_plan_rejects_aliasing_and_out_of_bounds_for_both_models() {
+    fn hybrid_seed_plan_rejects_aliasing_and_out_of_bounds_for_all_hybrid_models() {
         for (name, request) in [
             ("qwen3-8-27b", qwen3_8_27b::request as fn(&Value) -> anyhow::Result<Value>),
             ("qwen4-35b-a3b", qwen4_35b_a3b::request),
+            ("nemochonk-nano-95b", nemochonk_nano_95b::request),
         ] {
             let cfg = config(name);
             let rows = json!([[false, 0, 3], [true, 0, 1], [true, 40, 2]]);
@@ -182,7 +281,12 @@ mod tests {
             assert!(request(&json!({"config": cfg, "op": "seed_plan", "requests": [[true, 0, 1], [true, 0, 1]], "capacity": 4})).is_err());
             assert!(request(&json!({"config": cfg, "op": "seed_plan", "requests": [[true, 0, 4]], "capacity": 4})).is_err());
         }
-        // Attention-only Gemma4 rejects recurrent seed_plan op.
-        assert!(gemma4_12b::request(&json!({"config": config("gemma4-12b"), "op": "seed_plan", "requests": [], "capacity": 4})).is_err());
+        // Attention-only adapters reject recurrent seed_plan op.
+        for (name, request) in [
+            ("gemma4-12b", gemma4_12b::request as fn(&Value) -> anyhow::Result<Value>),
+            ("muse-glimmer-1.5-30b", muse_glimmer_1_5_30b::request),
+        ] {
+            assert!(request(&json!({"config": config(name), "op": "seed_plan", "requests": [], "capacity": 4})).is_err());
+        }
     }
 }
