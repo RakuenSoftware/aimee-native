@@ -20,7 +20,11 @@ class ModelAdapter:
             raise RuntimeError("select the model's dedicated Rust adapter")
         self.serving = config
         self.library = library or ctypes.CDLL(config["library"])
-        self.config = json.loads((Path(config["model"]) / "config.json").read_bytes())
+        model_root = Path(config["model"])
+        config_path = model_root / "config.json"
+        if not config_path.is_file() and (model_root / "params.json").is_file():
+            config_path = model_root / "params.json"
+        self.config = json.loads(config_path.read_bytes())
         self.entry = getattr(self.library, symbol)
         self.entry.argtypes, self.entry.restype = [ctypes.c_char_p], ctypes.c_void_p
         self.free = self.library.aimee_model_adapter_result_free
@@ -71,12 +75,12 @@ class ModelAdapter:
                   segments=store.metadata["segments"])
         if self.description["recurrent"]:
             if store.hybrid is None:
-                raise RuntimeError("Qwen adapter requires its complete hybrid prefix")
+                raise RuntimeError("hybrid adapter requires its complete hybrid prefix")
             recurrent=store.hybrid.spec["recurrent"]
             self.call("recurrent_layout", layouts=recurrent["layouts"], bytes=recurrent["bytes"])
         else:
             if store.hybrid is not None:
-                raise RuntimeError("Gemma adapter does not accept recurrent state")
+                raise RuntimeError("attention-only adapter does not accept recurrent state")
             profile = json.loads((Path(store.spec["root"]) / "profile.json").read_bytes())
             from importlib import metadata
             self.call("memory_profile", profile=profile, model_root=self.serving["model"],

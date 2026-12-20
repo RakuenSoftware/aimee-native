@@ -20,14 +20,14 @@ flowchart TB
   end
 
   subgraph Core["src/ (Root Rust crate)"]
-    Adapters["model_adapters/ (6 dedicated ABI adapters)"]
+    Adapters["model_adapters/ (8 dedicated ABI adapters)"]
     Store["native_store, compact_memory, vllm_runtime"]
     Adapters --> Store
   end
 
   subgraph PyVllm["distribution/vllm/ (Python runtime)"]
     RT["aimee_native_runtime (engines.py, admission, worker, preparation)"]
-    Wheels["distribution/release/build-model-plugins.py -> 6 model wheels + runtime wheel"]
+    Wheels["distribution/release/build-model-plugins.py -> 8 model wheels + runtime wheel"]
     RT --> Wheels
     Core -->|"libaimee_native.so per adapter"| Wheels
     Launcher -->|"aimee-model-client binary"| Wheels
@@ -58,7 +58,8 @@ These commands match `.github/workflows/ci.yml`:
 cargo test --locked --no-default-features
 
 for f in adapter-gemma4-e2b adapter-gemma4-e4b adapter-gemma4-12b \
-         adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b; do
+         adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b \
+         adapter-muse-glimmer-1-5-30b adapter-nemochonk-nano-95b; do
   cargo check --locked --lib --no-default-features --features "vllm-client,$f"
 done
 
@@ -157,14 +158,16 @@ model plugins:
 - **Python plugin registry:** Subclass `EngineClient` (or `BridgeEngineClient`
   / `PrefixCacheEngineClient`) in `distribution/vllm/aimee_vllm/engines.py` and
   register it with `register_engine`.
-- **New model tool dialect:** Add a variant to `ModelToolDialect` in
-  `distribution/launcher/src/native_tools.rs`, update `detect_dialect`,
-  `render_tool_bank_for_model`, `parse_raw_native_cli_calls`,
-  `attach_triggered_grammar`, `strip_completed_think`, and
-  `LoopPolicy::default` stop tokens, then add the adapter ID to
-  `SUPPORTED_MODELS` in `engine/mod.rs`.
+- **New model across all engines (including vLLM):** Declare a `ModelSpec` in
+  `src/model_adapters/<model>.rs` using `define_model_adapter!`, add its
+  `adapter-<id>` feature to `Cargo.toml` and `src/model_adapters/mod.rs`, add
+  its fixture to `distribution/vllm/tests/model_configs/`, register the adapter
+  ID in `distribution/launcher/src/engine/mod.rs` (`SUPPORTED_MODELS`),
+  `distribution/vllm/aimee_vllm/engines.py` (`SUPPORTED_MODELS`), and
+  `distribution/release/model_plugin_layout.py` (`MODELS`), and wire its tool
+  dialect in `distribution/launcher/src/native_tools.rs` (`ModelToolDialect`).
 
-## Build the six vLLM model wheels
+## Build all eight vLLM model wheels
 
 Build in a clean Python **3.12** environment with Cython, setuptools, wheel,
 and Python C headers. No model weights are required. The output directory must
@@ -176,13 +179,13 @@ python3 distribution/release/build-model-plugins.py \
   --output /absolute/path/to/new-build --version 0.3.4.dev0
 ```
 
-This emits all **6** model wheels (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
-`gemma4-26b`, `qwen3-8-27b`, `qwen4-35b-a3b`) and `aimee-native-runtime` with
-`AGPL-3.0-only` metadata, independent namespaces, and dedicated Rust adapter
-libraries.
+This emits all **8** model wheels (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
+`gemma4-26b`, `qwen3-8-27b`, `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`,
+`nemochonk-nano-95b`) and `aimee-native-runtime` with `AGPL-3.0-only` metadata,
+independent namespaces, and dedicated Rust adapter libraries.
 
 Finalize with the reviewed `vllm-gguf-plugin` wheel and exact third-party
-notice bundle, then audit all **6** models explicitly:
+notice bundle, then audit all **8** models explicitly:
 
 ```sh
 python3 distribution/release/finalize-model-plugins.py \
@@ -190,11 +193,13 @@ python3 distribution/release/finalize-model-plugins.py \
   --dependency /path/to/reviewed/vllm_gguf_plugin-0.0.5+triton-py3-none-any.whl \
   --notices /path/to/exact-notice-bundle \
   --output /absolute/path/to/final-wheels \
-  --models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b qwen4-35b-a3b
+  --models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b \
+           qwen4-35b-a3b muse-glimmer-1.5-30b nemochonk-nano-95b
 
 python3 distribution/release/audit-model-plugins.py \
   --wheels /absolute/path/to/final-wheels --output /path/to/audit.json \
-  --models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b qwen4-35b-a3b
+  --models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b \
+           qwen4-35b-a3b muse-glimmer-1.5-30b nemochonk-nano-95b
 ```
 
 After installing the finalized set into a fresh qualified environment and

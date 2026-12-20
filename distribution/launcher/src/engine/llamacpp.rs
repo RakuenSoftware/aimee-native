@@ -243,11 +243,16 @@ pub fn sync_bank_with_llamacpp(
     }
 
     // Cold prepare: warm the slot with the canonical bank prefix and snapshot its state.
+    // Include a minimal trailing user message because strict Jinja chat templates
+    // (for example Qwen3.8-27B and Mistral/NemoChonk) reject system-only message lists.
     let warm = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&json!({
             "model": model,
-            "messages": [{"role": "system", "content": bank_prefix}],
+            "messages": [
+                {"role": "system", "content": bank_prefix},
+                {"role": "user", "content": "."}
+            ],
             "max_tokens": 1,
             "temperature": 0,
             "id_slot": slot_id,
@@ -410,6 +415,18 @@ mod tests {
                     let mut raw = Vec::new();
                     let _ = req.as_reader().read_to_end(&mut raw);
                     let v: Value = serde_json::from_slice(&raw).unwrap();
+                    let has_user = v["messages"]
+                        .as_array()
+                        .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "user"));
+                    if !has_user {
+                        let _ = req.respond(
+                            Response::from_string(
+                                r#"{"error":{"code":500,"message":"Jinja Exception: No user query found in messages."}}"#,
+                            )
+                            .with_status_code(500),
+                        );
+                        continue;
+                    }
                     let model = v["model"].as_str().unwrap_or("").to_string();
                     state_bg.lock().unwrap().warms.push(model);
                     let _ = req.respond(Response::from_string(

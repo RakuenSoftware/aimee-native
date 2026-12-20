@@ -11,7 +11,7 @@ flowchart TD
   Enroll --> Choice{"Which inference engine?"}
   Choice -->|"Radiance, llama.cpp, SGLang, MLX, Strata, Basalt (all 8 models)"| PathA["Path A: Build Rust aimee-native binary (distribution/launcher)"]
   Choice -->|"Unmodified vLLM 0.30.0 (5 models on RTX 5080 / CUDA 13.0)"| PathB["Path B: Install signed v0.3.4 offline wheel bundle"]
-  Choice -->|"Unmodified vLLM 0.30.0 with Qwen4-35B-A3B or custom build (6 models)"| Dev["Build vLLM model wheels from source (docs/development.md)"]
+  Choice -->|"Unmodified vLLM 0.30.0 with Qwen4, Muse Glimmer, NemoChonk, or custom build (all 8 models)"| Dev["Build vLLM model wheels from source (docs/development.md)"]
 ```
 
 | Path | Engine | Install artifact | Qualification status |
@@ -156,9 +156,10 @@ Next, follow the guide for your engine or feature:
 ## Path B: Install the signed vLLM model plugins (`v0.3.4`)
 
 Use this path when **unmodified vLLM 0.30.0** serves one of the **5** models
-shipped in release `v0.3.4`. (`aimee-qwen4-35b-a3b` is available in source
-builds via [Development](development.md) and is not in the `v0.3.4` bundle.
-`muse-glimmer-1.5-30b` and `nemochonk-nano-95b` run through Path A.)
+shipped in release `v0.3.4`. `aimee-qwen4-35b-a3b`,
+`aimee-muse-glimmer-1-5-30b`, and `aimee-nemochonk-nano-95b` are built from
+source via [Development](development.md) and are not in the immutable `v0.3.4`
+bundle.
 
 ### Qualified runtime
 
@@ -285,4 +286,4 @@ Next, follow [vLLM plugin usage](usage.md) to write `serving.json`, set
   different models, checkpoints, or precision profiles.
 
 See [Release 0.3.4](releases/0.3.4.md) for the full release manifest and
-[Development](development.md) to build all **6** model wheels from source.
+[Development](development.md) to build all **8** model wheels from source.

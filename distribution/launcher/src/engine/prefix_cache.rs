@@ -195,11 +195,16 @@ pub fn sync_prefix_bank(
     }
 
     if warm_on_cold {
+        // Include a minimal trailing user message so strict Jinja chat templates
+        // (for example Qwen3.8-27B and Mistral/NemoChonk) accept the warm prefill.
         let warm = http
             .post(format!("{base}/v1/chat/completions"))
             .json(&json!({
                 "model": model,
-                "messages": [{"role": "system", "content": bank_prefix}],
+                "messages": [
+                    {"role": "system", "content": bank_prefix},
+                    {"role": "user", "content": "."}
+                ],
                 "max_tokens": 1,
                 "temperature": 0,
             }))
@@ -328,6 +333,18 @@ mod tests {
                     let mut raw = Vec::new();
                     let _ = req.as_reader().read_to_end(&mut raw);
                     let v: Value = serde_json::from_slice(&raw).unwrap();
+                    let has_user = v["messages"]
+                        .as_array()
+                        .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "user"));
+                    if !has_user {
+                        let _ = req.respond(
+                            Response::from_string(
+                                r#"{"error":{"code":500,"message":"Jinja Exception: No user query found in messages."}}"#,
+                            )
+                            .with_status_code(500),
+                        );
+                        continue;
+                    }
                     bg.lock()
                         .unwrap()
                         .push(v["model"].as_str().unwrap_or("").to_string());

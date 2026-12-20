@@ -12,12 +12,17 @@ import tempfile
 from types import SimpleNamespace
 
 MODELS = ('gemma4-12b', 'gemma4-26b', 'qwen3-8-27b', 'gemma4-e2b', 'gemma4-e4b')
+ALL_MODELS = (
+    'gemma4-e2b', 'gemma4-e4b', 'gemma4-12b', 'gemma4-26b',
+    'qwen3-8-27b', 'qwen4-35b-a3b', 'muse-glimmer-1.5-30b', 'nemochonk-nano-95b',
+)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--expected-version', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--models', nargs='+', choices=ALL_MODELS, default=list(MODELS))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     configs = root / 'distribution/vllm/tests/model_configs'
@@ -32,8 +37,9 @@ def main():
         check('one matching shared runtime', importlib.metadata.version('aimee-native-runtime') == args.expected_version)
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
-            for model in MODELS:
-                package = 'aimee_' + model.replace('-', '_')
+            selected = tuple(args.models)
+            for model in selected:
+                package = 'aimee_' + model.replace('-', '_').replace('.', '_')
                 distribution = importlib.metadata.distribution(package)
                 check(model + ' installed version', distribution.version == args.expected_version)
                 license_name = distribution.metadata.get('License-Expression') or distribution.metadata.get('License')
@@ -46,7 +52,7 @@ def main():
                 (home / 'config.json').write_bytes((configs / (model + '.json')).read_bytes())
                 adapter = module.ModelAdapter({'adapter': model, 'model': str(home)})
                 check(model + ' real Rust binding', adapter.description['adapter'] == model)
-                for other in MODELS:
+                for other in selected:
                     (home / 'config.json').write_bytes((configs / (other + '.json')).read_bytes())
                     if other == model:
                         continue

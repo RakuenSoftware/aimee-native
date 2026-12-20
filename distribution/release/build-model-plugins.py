@@ -84,7 +84,7 @@ def build(model, package, source, output, version):
         lock = rust / "Cargo.lock"
         lock.write_text(lock.read_text().replace('name = "aimee-qwen"', 'name = "aimee-native"'))
         for name in MODELS:
-            feature = "adapter-" + name
+            feature = "adapter-" + name.replace(".", "-")
             if feature + " =" not in text:
                 text = text.replace("[features]", "[features]\n" + feature + " = []")
         manifest.write_text(text)
@@ -92,7 +92,7 @@ def build(model, package, source, output, version):
                    PYTHON_INCLUDE=__import__("sysconfig").get_path("include"))
         subprocess.run(["cargo", "build", "--manifest-path", str(manifest), "--locked",
                         "--release", "--lib", "--no-default-features", "--features",
-                        "vllm-portable,adapter-" + model], env=env, check=True)
+                        "vllm-portable,adapter-" + model.replace(".", "-")], env=env, check=True)
         library = Path(env["CARGO_TARGET_DIR"]) / "release/libaimee_native.so"
         symbols = subprocess.check_output(["nm", "-D", str(library)], text=True)
         for name, candidate in MODELS.items():

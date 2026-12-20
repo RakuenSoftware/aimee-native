@@ -22,6 +22,8 @@ SUPPORTED_MODELS = {
     'gemma4-26b': ('aimee_gemma4_26b', 'aimee_gemma4_26b_adapter'),
     'qwen3-8-27b': ('aimee_qwen3_8_27b', 'aimee_qwen3_8_27b_adapter'),
     'qwen4-35b-a3b': ('aimee_qwen4_35b_a3b', 'aimee_qwen4_35b_a3b_adapter'),
+    'muse-glimmer-1.5-30b': ('aimee_muse_glimmer_1_5_30b', 'aimee_muse_glimmer_1_5_30b_adapter'),
+    'nemochonk-nano-95b': ('aimee_nemochonk_nano_95b', 'aimee_nemochonk_nano_95b_adapter'),
 }
 
 
@@ -185,6 +187,10 @@ class VllmEngine(EngineClient):
                 '--quantization', 'gguf',
             ]
             env['AIMEE_GGUF_ENABLE'] = '1'
+        else:
+            model_dir = Path(config['model'])
+            if model_dir.is_dir() and not (model_dir / 'config.json').is_file() and (model_dir / 'params.json').is_file():
+                args += ['--config-format', 'mistral', '--load-format', 'mistral', '--tokenizer-mode', 'mistral']
         return args, env
 
 

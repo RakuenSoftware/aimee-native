@@ -2,10 +2,10 @@
 
 This guide covers configuring, running, and troubleshooting the dedicated vLLM
 model plugins after you have enrolled the host and installed release **v0.3.4**
-(or built all **6** plugins from source). If you have not installed the wheels
+(or built all **8** plugins from source). If you have not installed the wheels
 yet, start with [Installation](install.md).
 
-One serving process binds one model plugin. All **6** packages share
+One serving process binds one model plugin. All **8** packages share
 `aimee-native-runtime`, while model weights, native-bank checkpoints,
 precision, and position protocols must match exactly. Matching layer dimensions
 do not make a different checkpoint compatible.
@@ -87,9 +87,23 @@ instance-owned state under `--root`.
   reservation offloaded only 0.02 GiB, climbed to 12.15 GiB GPU use, and ran
   out of memory. The qualified profile reserves **13.69 GiB** of VRAM and needs
   that space free at startup.
-- **Qwen4 35B A3B:** Available when building plugins from source (not in the
-  `v0.3.4` wheel set). Requires hardware qualification before production vLLM
-  deployment.
+- **Qwen4 35B A3B (`aimee-qwen4-35b-a3b`):** Hybrid Gated DeltaNet MoE plugin
+  available in source builds (not in the `v0.3.4` wheel set). Requires
+  `enable_hybrid_native: true`, an immutable `model_revision`, and local
+  hardware qualification before production vLLM deployment.
+- **Muse Glimmer 1.5 30B (`aimee-muse-glimmer-1-5-30b`):** Attention-only
+  sliding + full NoPE plugin (**52** layers, `head_dim: 128`,
+  `num_key_value_heads: 2`, `sliding_window: 2048`) available in source builds.
+  Requires local hardware qualification before production vLLM deployment.
+- **NemoChonk Nano 95B A7B (`aimee-nemochonk-nano-95b`):** Hybrid Gated Delta
+  Product + sparse-attention MoE plugin (**72** sublayers: **8** attention,
+  **32** GDP linear) available in source builds. Supports both Mistral native
+  `params.json`/`tekken.json` checkpoints (passing `--config-format mistral`,
+  `--load-format mistral`, and `--tokenizer-mode mistral` automatically when
+  `config.json` is absent) and HuggingFace configs. Uses `[SYSTEM_PROMPT]` /
+  `[/SYSTEM_PROMPT]` closed prefixes and requires `enable_hybrid_native: true`,
+  an immutable `model_revision`, and local hardware qualification before
+  production vLLM deployment.
 
 ### Memory budgets and vLLM limits
 

@@ -55,8 +55,8 @@ flowchart TB
 | Gemma4 26B A4B | `gemma4-26b` | MoE sliding + global Attention | `Gemma4` | `aimee-gemma4-26b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
 | Qwen 3.8 27B | `qwen3-8-27b` | Hybrid Attention + Gated DeltaNet | `QwenXml` | `aimee-qwen3-8-27b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`), RX 7900 XTX (`Q4_K_M`) |
 | Qwen4 35B A3B | `qwen4-35b-a3b` | Hybrid MoE Attention + GDN + PLE | `QwenXml` | `aimee-qwen4-35b-a3b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.9.0+**) |
-| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | Not packaged | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
-| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | Not packaged | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | `aimee-muse-glimmer-1-5-30b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | `aimee-nemochonk-nano-95b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
 
 Unvalidated engine and model pairs define the integration contract and require
 hardware qualification on your target stack before production use.
