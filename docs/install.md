@@ -18,9 +18,9 @@ flowchart TD
 
 | Path | Engine | Install artifact | Models covered | Qualification status |
 |---|---|---|---|---|
-| **[Path A](#path-a-install-the-multi-engine-launcher-aimee-native)** | Radiance, `llama.cpp`, SGLang, MLX, Strata, Basalt | `aimee-native` Rust binary (`distribution/launcher`) | All **8** models | Bare-metal dual RX 7900 XTX (`tp=2`) validated on Radiance for Qwen4-35B-A3B (**2.9.0+**), Muse Glimmer 1.5 30B (**2.11.0+**), and NemoChonk Nano 95B A7B (**2.11.0+**); single RTX 5080 validation covers all **8** models on `llama.cpp` (`b13546`), **3** packs on Basalt `v0.10.0`, NemoChonk on Strata `0.1.85`, and Gemma4 E2B on SGLang `1.0.1` |
-| **[Path B](#path-b-install-the-signed-vllm-model-plugins-v034)** | Unmodified vLLM **0.30.0** | Signed `v0.3.4` offline wheel bundle (**7** wheels) | **5** models (`gemma4-{e2b,e4b,12b,26b}`, `qwen3-8-27b`) | Qualified on single NVIDIA RTX 5080 (CUDA **13.0**, Torch **2.13.0+cu130**, driver **615.71.09+**) |
-| **[Path C](#path-c-build-all-8-vllm-model-plugins-from-source)** | Unmodified vLLM **0.30.0** | Source-built wheels (**8** model wheels + runtime + `vllm-gguf-plugin`) | All **8** models (adds `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, `nemochonk-nano-95b`) | All **8** wheels pass GPU kernel and ABI gates on RTX 5080 (`sm_120`); live serving of models larger than 16 GiB requires matching VRAM and local hardware qualification |
+| **[Path A](#path-a-install-the-multi-engine-launcher-aimee-native)** | Radiance, `llama.cpp`, SGLang, MLX, Strata, Basalt | `aimee-native` Rust binary (`distribution/launcher`) | All **8** models | Bare-metal dual RX 7900 XTX (`tp=2`) validated on Radiance for Qwen4-35B-A3B (**2.9.0+**), Muse Glimmer 1.5 30B (**2.11.0+**), and NemoChonk Nano 95B A7B (**2.11.0+**); single RTX 5080 (**96 GiB** RAM LXC) validation covers **8/8** models on `llama.cpp` (`b13546`), **6/8** on SGLang `1.0.1`, **4/4** fitting/MoE packs on Basalt `v0.10.0`, and **2/2** supported models on Strata CUDA `13` ([report](validation/multi-engine-rtx5080-20261220.md)) |
+| **[Path B](#path-b-install-the-signed-vllm-model-plugins-v034)** | Unmodified vLLM **0.30.0** | Signed `v0.3.4` offline wheel bundle (**7** wheels) | **5** models (`gemma4-{e2b,e4b,12b,26b}`, `qwen3-8-27b`) | Qualified on single NVIDIA RTX 5080 (CUDA **13.0**, Torch **2.13.0+cu130**, driver **615.71.09+**); all **5** pass live enrolled checks on RTX 5080 (`qwen3-8-27b` via `UD-Q2_K_XL` or CPU offload) |
+| **[Path C](#path-c-build-all-8-vllm-model-plugins-from-source)** | Unmodified vLLM **0.30.0** | Source-built wheels (**8** model wheels + runtime + `vllm-gguf-plugin`) | All **8** models (adds `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, `nemochonk-nano-95b`) | All **8** wheels pass GPU kernel and ABI gates on RTX 5080 (`sm_120`); **5/8** pass live enrolled serving on RTX 5080; `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, and `nemochonk-nano-95b` have upstream vLLM `0.30.0` loader limits documented in the [RTX 5080 report](validation/multi-engine-rtx5080-20261220.md) |
 
 ## Prerequisites for all paths
 
@@ -45,9 +45,13 @@ flowchart TD
   macOS Apple Silicon for `llama.cpp` and Strata; macOS Apple Silicon for
   `mlx_lm.server` (`serve-mlx`).
 - **Containers and LXCs:** Expose the host GPU device nodes and driver
-  libraries to the guest. For vLLM inside a container without `nvcc`, set
-  `VLLM_USE_FLASHINFER_SAMPLER=0` so vLLM uses the native PyTorch sampler
-  instead of JIT-compiling FlashInfer kernels.
+  libraries to the guest. In containers without a full CUDA toolkit (`nvcc`):
+  - For vLLM, set `VLLM_USE_FLASHINFER_SAMPLER=0` (and `VLLM_USE_DEEP_GEMM=0`
+    on FP8 MoE checkpoints) to avoid JIT-compiling FlashInfer or DeepGEMM.
+  - For SGLang, set `SGLANG_ENABLE_JIT_DEEPGEMM=0`, pass
+    `--fp4-gemm-backend marlin` for NVFP4 checkpoints, and use
+    `--enable-paged-experts` (not `--cpu-offload-gb`) for Qwen4-35B-A3B so
+    pinned PLE host embeddings stay off the device.
 
 No path requires a Go toolchain, an Aimee source checkout, or a second model on
 the Aimee server.

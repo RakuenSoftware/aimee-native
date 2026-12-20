@@ -199,6 +199,11 @@ mod tests {
         let mut bad = layouts.clone();
         bad.pop();
         assert!(qwen4_35b_a3b::request(&json!({"config":cfg,"op":"recurrent_layout","layouts":bad,"bytes":offset})).is_err());
+        let mut exp_cfg = cfg.clone();
+        exp_cfg["model_type"] = json!("qwen4_exp");
+        exp_cfg["text_config"]["model_type"] = json!("qwen4_exp_text");
+        let exp_desc = qwen4_35b_a3b::request(&json!({"config":exp_cfg,"op":"describe"})).unwrap();
+        assert_eq!(exp_desc["adapter"], "qwen4-35b-a3b");
     }
     #[test]
     fn small_adapters_reject_all_other_models_and_changed_architecture() {
