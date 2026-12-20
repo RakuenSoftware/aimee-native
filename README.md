@@ -6,15 +6,32 @@ authorization, and updates; this repository owns the model adapters, local
 native-bank preparation, hybrid tool loop, and serving bridges on the inference
 host.
 
+## Install
+
+Start with [Installation](docs/install.md). Every path enrolls the inference
+host against
+[Aimee v1.0.2](https://github.com/RakuenSoftware/aimee/releases/tag/v1.0.2)
+over mTLS first, then installs the runtime for your engine:
+
+- **Radiance, `llama.cpp`, SGLang, MLX, Strata, or Basalt (all 8 models):**
+  [Path A: Multi-engine Rust launcher](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native).
+- **Unmodified vLLM 0.30.0 (5 models, signed `v0.3.4` wheels):**
+  [Path B: Signed vLLM model plugins](docs/install.md#path-b-install-the-signed-vllm-model-plugins-v034).
+- **Unmodified vLLM 0.30.0 (all 8 models, including Qwen4, Muse Glimmer, and NemoChonk):**
+  [Path C: Build all 8 vLLM plugins from source](docs/install.md#path-c-build-all-8-vllm-model-plugins-from-source).
+
+No path requires a Go toolchain, an Aimee source checkout, or a second model on
+the Aimee server. You supply local model weights and operate the model host.
+
+## Why outside the prompt
+
 Putting memory in the chat prompt forces the model to re-read it on every turn
 and mixes trusted state with untrusted conversation text. Prepending dynamic
 recall at token 0 also busts the engine's KV prefix cache whenever recalled
 facts change. Aimee Native splits the prefix: static persona instructions
 (**Slot 0**) and optional Native CLI tool definitions (**Slot 1**) stay warm at
 the front of the bank, while turn-specific memory and prefetch context
-(**Slot 2**) attach only to the current request tail. You operate the model
-host and supply your own weights in exchange for keeping memory off third-party
-inference APIs.
+(**Slot 2**) attach only to the current request tail.
 
 ```mermaid
 flowchart LR
@@ -33,13 +50,13 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
 | Engine | Subcommand | Native state mechanism | Install path |
 |---|---|---|---|
-| **Radiance** | `serve-radiance` | Named static banks (`/v1/native/banks`, `native_bank_id`) + ephemeral Slot 2 tail | Build Rust launcher from source (or model plugin) |
-| **vLLM** | `serve` | Dedicated attention and hybrid GDN native banks | Signed `v0.3.4` wheel bundle (or build from source) |
-| **`llama.cpp`** | `serve-llamacpp` | Slot state snapshots (`/slots/{id}?action=save\|restore`) + ephemeral Slot 2 tail | Build Rust launcher from source (or model plugin) |
-| **SGLang** | `serve-sglang` | RadixAttention KV and hybrid prefix tree + ephemeral Slot 2 tail | Build Rust launcher from source (or model plugin) |
-| **MLX** | `serve-mlx` | `mlx_lm.server` unified-memory prompt cache (Apple Silicon) | Build Rust launcher from source (or model plugin) |
-| **Strata** | `serve-strata` | Memory and disk prefix cache for VRAM/RAM-split MoE | Build Rust launcher from source (or model plugin) |
-| **Basalt** | `serve-basalt` | Slot checkpoint and conversation cache (NVIDIA Blackwell) | Build Rust launcher from source (or model plugin) |
+| **Radiance** | `serve-radiance` | Named static banks (`/v1/native/banks`, `native_bank_id`) + ephemeral Slot 2 tail | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
+| **vLLM** | `serve` | Dedicated attention and hybrid GDN native banks | [Path B (`v0.3.4`)](docs/install.md#path-b-install-the-signed-vllm-model-plugins-v034) or [Path C (source)](docs/install.md#path-c-build-all-8-vllm-model-plugins-from-source) |
+| **`llama.cpp`** | `serve-llamacpp` | Slot state snapshots (`/slots/{id}?action=save\|restore`) + ephemeral Slot 2 tail | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
+| **SGLang** | `serve-sglang` | RadixAttention KV and hybrid prefix tree + ephemeral Slot 2 tail | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
+| **MLX** | `serve-mlx` | `mlx_lm.server` unified-memory prompt cache (Apple Silicon) | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
+| **Strata** | `serve-strata` | Memory and disk prefix cache for VRAM/RAM-split MoE | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
+| **Basalt** | `serve-basalt` | Slot checkpoint and conversation cache (NVIDIA Blackwell) | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
 
 | Model | Adapter ID | Tool dialect | Multi-engine launcher (6 HTTP engines) | Dedicated vLLM plugin |
 |---|---|---|---|---|
@@ -51,12 +68,6 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 | Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+** | `aimee-qwen4-35b-a3b` (source build) |
 | Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+** | `aimee-muse-glimmer-1-5-30b` (source build) |
 | NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+** | `aimee-nemochonk-nano-95b` (source build) |
-
-Start with [Installation](docs/install.md) for setup on any engine. Every
-engine requires an enrolled
-[Aimee v1.0.2](https://github.com/RakuenSoftware/aimee/releases/tag/v1.0.2)
-thin-client profile and locally supplied model weights. None requires a Go
-checkout or a second model on the Aimee server.
 
 ## Authority boundary
 
@@ -97,9 +108,9 @@ These guarantees have clear edges:
 
 | Task | Guide |
 |---|---|
+| Install the multi-engine launcher, signed `v0.3.4` vLLM wheels, or all 8 vLLM wheels from source | [Installation](docs/install.md) |
 | Understand the 3-slot layout, prefix caching, and trust boundaries | [Architecture](docs/architecture.md) |
 | Enable `--native-tools`, 5 model dialects, hybrid read/write loop, and telemetry | [Native CLI tools](docs/native-tools.md) |
-| Install the multi-engine launcher or signed `v0.3.4` vLLM wheels | [Installation](docs/install.md) |
 | Compare all 7 engines, 8 models, and CLI flags | [Supported engines](docs/engines.md) |
 | Configure, run, and troubleshoot vLLM plugins | [vLLM plugin usage](docs/usage.md) |
 | Run all 8 models on Radiance (`serve-radiance`) | [Radiance guide](docs/radiance.md) |

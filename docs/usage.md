@@ -2,8 +2,9 @@
 
 This guide covers configuring, running, and troubleshooting the dedicated vLLM
 model plugins after you have enrolled the host and installed release **v0.3.4**
-(or built all **8** plugins from source). If you have not installed the wheels
-yet, start with [Installation](install.md).
+([Installation: Path B](install.md#path-b-install-the-signed-vllm-model-plugins-v034))
+or built all **8** plugins from source
+([Installation: Path C](install.md#path-c-build-all-8-vllm-model-plugins-from-source)).
 
 One serving process binds one model plugin. All **8** packages share
 `aimee-native-runtime`, while model weights, native-bank checkpoints,
@@ -191,4 +192,5 @@ For upgrades and rollback, see [Installation: Upgrades and rollback](install.md#
 | Bank or checkpoint mismatch | `config.json`/tokenizer directory, `gguf_weights_sha256`, `gguf_weight_profile`, runtime versions, or position protocol |
 | Admission or budget failure | `host_memory_budget`, `device_memory_budget`, and `disk_budget` (separate from `gpu_memory_utilization`) |
 | Unsupported vLLM version | Installed vLLM must match **0.30.0** (including qualified vendor suffixes) |
+| FlashInfer sampler JIT error (`find_cuda_home`) in a container | Container lacks `nvcc`; set `VLLM_USE_FLASHINFER_SAMPLER=0` so vLLM uses the native PyTorch sampler |
 | Go build fails on retired Aimee APIs | Enrolled serving needs no Go build; use the pinned research dependency in [Development](development.md) if building legacy Go tools |

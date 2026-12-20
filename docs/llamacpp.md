@@ -45,8 +45,8 @@ flowchart LR
 
 ## 1. Start `llama-server` with slot persistence
 
-Enable `--slot-save-path` so `llama-server` can save and restore KV and
-recurrent state snapshots:
+Enable `--slots` and `--slot-save-path` so `llama-server` can save and restore
+KV and recurrent state snapshots:
 
 ```sh
 mkdir -p -m 0700 /var/lib/aimee-native/slots
@@ -58,12 +58,14 @@ llama-server \
   --port 8080 \
   --ctx-size 32768 \
   --parallel 2 \
+  --slots \
   --slot-save-path /var/lib/aimee-native/slots
 ```
 
 This works with any GGUF checkpoint for `gemma4-e2b`, `gemma4-e4b`,
 `gemma4-12b`, `gemma4-26b`, `qwen3-8-27b`, `qwen4-35b-a3b`,
-`muse-glimmer-1.5-30b`, or `nemochonk-nano-95b`.
+`muse-glimmer-1.5-30b`, or `nemochonk-nano-95b` (`nemochonk-nano-95b` requires
+`llama.cpp b13546` or newer).
 
 ## 2. Start `serve-llamacpp`
 
