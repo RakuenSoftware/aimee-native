@@ -1,61 +1,66 @@
 # Qwen4 native memory with Radiance (`serve-radiance`)
 
 `aimee-native serve-radiance` is a Rust HTTP bridge that sits in front of
-**Radiance 2.9.0**. On every chat turn, it fetches Aimee-authorized memory and
-instructions over mTLS, warms or reuses a named native bank inside Radiance,
-and forwards `/v1/chat/completions` with `native_bank_id`. Memory stays outside
-`messages` while Radiance keeps full multi-GPU (`tp=2`) decode speed and SSE
-streaming.
+**Radiance** (**2.9.0+**). On every chat turn, it fetches Aimee-authorized
+instructions, memory, and optional Native CLI tools over mTLS, warms or reuses
+a deterministic static Slot 0+1 bank inside Radiance, attaches turn-specific
+Slot 2 memory ephemerally at the request tail, and forwards
+`/v1/chat/completions` with `native_bank_id`. Radiance keeps full multi-GPU
+(`tp=2`) decode speed and SSE streaming.
 
 For installation, follow [Installation: Path A](install.md#path-a-install-the-multi-engine-launcher-aimee-native).
-For all six models on Radiance, see [Radiance guide](radiance.md). This guide
+For all **8** models on Radiance, see [Radiance guide](radiance.md). This guide
 covers the Qwen4-35B-A3B `IQ6R` conversion recipe, Radiance tuning, systemd
-setup, and the recorded `.252` bare-metal validation results.
+setup, and the preserved `.252` bare-metal validation record.
 
 ## How the bridge works
 
 ```mermaid
 flowchart LR
   C["Client / Open WebUI / Aimee"] -->|"POST /v1/chat/completions (no memory in messages)"| B["aimee-native serve-radiance (:8001)"]
-  B -->|"1. mTLS POST /v1/native/primitive"| A["Aimee Server (:8743)"]
-  A -->|"Instructions + authorized records + revisions"| B
-  B -->|"2. POST /v1/native/banks (on miss or revision change)"| R["Radiance 2.9.0 (:8000)"]
+  B -->|"1. mTLS POST /v1/native/primitive (+ optional /v1/native/tools)"| A["Aimee Server (:8743)"]
+  A -->|"Slot 0 instructions + Slot 1 tools + Slot 2 records"| B
+  B -->|"2. POST /v1/native/banks (aimee-static-..., pin_qsa=true on miss)"| R["Radiance (:8000)"]
   B -->|"3. POST /v1/native/banks/delete (LRU eviction past 8)"| R
-  B -->|"4. POST /v1/chat/completions + native_bank_id"| R
+  B -->|"4. POST /v1/chat/completions + native_bank_id + ephemeral Slot 2 tail"| R
   R -->|"Restores Attention KV + DeltaNet state from ckpt_store"| C
 ```
 
-- **Authority stays with Aimee.** Every chat request calls
+- **Static Slot 0+1 bank, ephemeral Slot 2 tail.** `compute_static_bank_identity`
+  hashes `static-v1`, the model name, trimmed Slot 0 `instructions`, and Slot 1
+  `tool_bank_digest` into `aimee-static-<20-hex>`. Dynamic Slot 2 memory and
+  prefetch lines attach to the current request tail as `<aimee-memory>` so
+  recalled facts changing between turns never churn `native_bank_id` or bust
+  the conversation's KV and DeltaNet prefix cache. See
+  [Architecture](architecture.md#three-slot-native-layout-static-prefix-and-ephemeral-tail).
+- **Authority and graceful degradation.** Every chat turn checks
   `POST /v1/native/primitive` over mTLS using the enrolled thin-client profile
   (`remote.conf`, `tls/client.crt`, `tls/client.key`, and `remote-ca.pem` when
-  pinned). If Aimee denies the request or cannot be reached, `serve-radiance`
-  returns HTTP **503** and never reuses stale state.
-- **Deterministic bank identity.** `compute_bank_identity` hashes the model
-  name, optional trimmed `instructions`, and sorted
-  `(owner_id, record_id, record_revision)` tuples into `aimee-<24-hex>`.
-  Unchanged working sets reuse the warm bank with zero re-prefill.
-- **Per-model LRU of 8 warm banks.** The bridge keeps up to **8** warm banks
-  per model in recency order. Before warm reuse it checks
+  pinned). If Aimee is unreachable, the bridge omits Slot 2 recall and reuses
+  any cached static Slot 0+1 bank rather than blocking local inference or
+  injecting unverified memory. If Radiance itself fails bank preparation, the
+  bridge returns HTTP **502**.
+- **Per-model LRU of 8 warm banks.** The bridge retains up to **8** warm static
+  banks per model in recency order. Before warm reuse it checks
   `GET /v1/native/banks?model=...` so a Radiance restart or manual eviction
-  triggers a clean re-warm. Empty recalls return ordinary chat without wiping
-  warm banks used by concurrent sessions. Only when a model exceeds 8 warm
-  banks does the bridge delete the least-recently-used bank.
-- **Persona and role instructions go first.** Incoming `X-Aimee-Persona` and
-  `X-Aimee-Role` HTTP headers are forwarded to `/v1/native/primitive`. When
-  Aimee returns an `instructions` block, `serve-radiance` places it at the
-  front of the bank text ahead of memory records and includes it in the bank
-  hash. Default `--limit-tokens` is **6144** (valid range **64** to **8192**)
-  so up to 4k tokens of persona/role instructions and recalled records fit
-  together.
-- **Bounded hints and baseline fallback.** The bridge extracts `task_hint`
-  (capped at **1,024** UTF-8 bytes) from the latest non-empty `user` message,
-  falling back to `assistant`, `tool`, or `system` for compacted tool loops. If
-  that lexical query returns zero records, it issues a session-baseline lookup
-  (`session_start: true`) before concluding the working set is empty.
+  triggers a clean re-warm. Empty recalls never wipe warm banks used by
+  concurrent sessions. Only when a model exceeds **8** warm banks does the
+  bridge evict the least-recently-used bank.
+- **Qwen4 `pin_qsa` and Native CLI tools.** For any model ID containing
+  `"qwen4"`, `serve-radiance` sets `"pin_qsa": true` when preparing banks.
+  Passing `--native-tools` enables Slot 1 CLI tool definitions (`QwenXml`
+  dialect), triggered EBNF grammar (`<tool_call>`), and the bounded hybrid
+  in-runtime read/write loop (see [Native CLI tools](native-tools.md)).
+- **Bounded hints, context forwarding, and baseline fallback.** The bridge
+  forwards `X-Aimee-Persona`, `X-Aimee-Role`, `X-Aimee-Project`,
+  `X-Aimee-Workspace`, and `X-Aimee-Cwd` (inferring missing project/cwd from
+  working-directory lines in messages). It extracts `task_hint` (capped at
+  **1,024** UTF-8 bytes) from the latest non-empty `user` message, falling back
+  to `assistant`, `tool`, `system`, or `prompt`, then issues
+  `session_start: true` if the lexical query returns zero records.
 - **Out-of-prompt state in Radiance.** Radiance's `prefix_cache` and
   `ckpt_store` (`ckpt_snap_ok = 1` in `qwen4exp_fp8.cpp`) snapshot both paged
-  Attention KV and Gated DeltaNet recurrent state. Chat turns pass only
-  `native_bank_id`.
+  Attention KV and Gated DeltaNet recurrent state for the warmed bank.
 
 ## Radiance named native-bank API
 
@@ -64,13 +69,14 @@ flowchart LR
 
 | Endpoint | Purpose | Semantics |
 |---|---|---|
-| `POST /v1/native/banks` | Prepare and warm a bank | Accepts `{"model", "id", "revision", "text"}`. Encodes `text` with `encode_no_special_spans` (blocking control-token injection), runs a 1-token prefill to populate Attention KV and DeltaNet state, and returns `{"id", "revision", "n_tokens", "warmed": true, "prefill_ms"}`. |
+| `POST /v1/native/banks` | Prepare and warm a bank | Accepts `{"model", "id", "revision", "text", "pin_qsa"}`. Encodes `text` with `encode_no_special_spans` (blocking control-token injection), runs a 1-token prefill to populate Attention KV and DeltaNet state, and returns `{"id", "revision", "format", "n_tokens", "warmed": true, "prefill_ms"}`. |
 | `GET /v1/native/banks` | List prepared banks | Returns `{"banks": [{"id", "revision", "n_tokens", "prepared_at"}]}` without memory text or tokens. |
 | `POST /v1/native/banks/delete` | Evict a bank | Accepts `{"model", "id"}` (also `DELETE /v1/native/banks/:id`). Returns `{"deleted": "<id>"}` or `404`. |
 | `POST /v1/chat/completions` | Attach bank by ID | Accepts optional `"native_bank_id": "<id>"`. Fails closed with HTTP **404** if the bank is missing or evicted; otherwise prepends the warmed prefix tokens inside Radiance (deduplicating BOS and shifting `history_end`). |
 
 The bridge also proxies `GET /health`, `GET /v1/health`, and `GET /v1/models`
-directly to Radiance.
+directly to Radiance, and serves live tool/cache counters on
+`GET /v1/native/telemetry`.
 
 ## Convert Qwen4-35B-A3B for Radiance (`IQ6R` + BF16 n-grams in RAM)
 
@@ -80,7 +86,7 @@ Start from a BF16 safetensors checkpoint (for example
 Choose `IQ6R` (`u6` trellis) over `IQ8R` (`i8` experts) on `gfx1100`. In
 Radiance 2.9.0 `libr3d`, `IQ6R` dispatches to `moe_gemm_iqr`, which launches
 roughly **1,600** workgroups (1 per active expert by 16-column tile) and
-saturates all 96 CUs at `c=1`. Plain `i8` experts (`IQ8R`) dispatch to
+saturates all **96** CUs at `c=1`. Plain `i8` experts (`IQ8R`) dispatch to
 `moe_gemm_i8a8` with a fixed sorted-row grid (**8** to **56** workgroups at
 `c=1`), which ran roughly **2.2x** slower at `c=1` and fit half as much KV
 cache.
@@ -90,8 +96,8 @@ cache.
 The full 64-line data-free recipe mirrors Radiance's `qwen4-35b-a3b-iq6r`
 layout with four main rules:
 
-- **Keep outlier experts in `bf16`.** Retain the 38 high-energy outlier experts
-  with `cast dtype=bf16`.
+- **Keep outlier experts in `bf16`.** Retain the **38** high-energy outlier
+  experts with `cast dtype=bf16`.
 - **Quantize routed experts to `u6` trellis:**
   ```text
   blk.*.ffn_gate_up_exps.*.weight  gptq codes=u6 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.24
@@ -175,7 +181,7 @@ Wants=network-online.target radiance.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/aimee-native --root /var/lib/aimee-native serve-radiance --listen 0.0.0.0:8001 --radiance-url http://127.0.0.1:8000 --model qwen4-unbound-iq6r --store all
+ExecStart=/usr/local/bin/aimee-native --root /var/lib/aimee-native serve-radiance --listen 0.0.0.0:8001 --radiance-url http://127.0.0.1:8000 --model qwen4-unbound-iq6r --store all --native-tools
 Restart=on-failure
 RestartSec=3
 
@@ -197,8 +203,10 @@ sudo systemctl enable --now aimee-native-radiance.service
 | `--listen` | `127.0.0.1:8001` | Listen address for OpenAI-compatible HTTP ingress |
 | `--radiance-url` | `http://127.0.0.1:8000` | Upstream Radiance base URL |
 | `--model` | none | Fallback model name when omitted from a chat request body |
-| `--limit-tokens` | `6144` | Token budget requested from Aimee (valid range **64** to **8192**) |
+| `--limit-tokens` | `6144` | Token budget requested from Aimee (**64** to **8192**) |
 | `--store` | `all` | Memory store scope: `all` (personal + shared KB, degrading to personal-only if no KB is attached), `user` (personal only), or `kb` (shared KB only) |
+| `--native-tools` | `false` | Enable Slot 1 Native CLI Tool Bank (`/v1/native/tools`) and hybrid `[R]`/`[W]` loop |
+| `--native-budget-tokens` | `16384` | Combined token ceiling across Slots 0, 1, and 2 (minimum **512**) |
 
 Point Open WebUI, Aimee, or any OpenAI-compatible client at
 `http://<radiance-host>:8001/v1` (or put `smoothllm-wake` in front of `:8001`).
@@ -207,9 +215,10 @@ Point Open WebUI, Aimee, or any OpenAI-compatible client at
 
 Measured on AMD Threadripper 3970X, 256 GiB DDR4, 2x RX 7900 XTX (`gfx1100`),
 SmoothKernel `7.4.0-rc6-94-smoothkernel-exp-rc6-bore-thinlto`, ROCm
-`10.2.0-2`, and Radiance `2.9.0`. These measurements cover the initial
-single-bank bridge before the 8-bank LRU and persona/role instruction additions
-(which are covered by unit tests in `distribution/launcher/src/engine/radiance.rs`).
+`10.2.0-2`, and Radiance `2.9.0`. This preserved record covers the initial
+single-bank bridge (prior to the 8-bank LRU, Slot 0+1 static / Slot 2 tail
+split, graceful authority degradation, and `--native-tools`, which are covered
+by unit tests in `distribution/launcher/src/engine/` and `native_tools.rs`).
 
 ### End-to-end native-memory protocol (7/7 pass)
 

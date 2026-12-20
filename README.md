@@ -1,45 +1,59 @@
 # Aimee Native
 
-Aimee Native delivers Aimee-authorized memory to local models as model-native
-state instead of prompt text. Memory never enters `messages`. Aimee owns
-authentication, source selection, authorization, and updates; this repository
-owns the model adapters, native-bank preparation, and serving integration on
-the inference host.
+Aimee Native delivers Aimee-authorized memory and CLI tools to local models
+outside the chat prompt. Aimee owns authentication, source selection,
+authorization, and updates; this repository owns the model adapters, local
+native-bank preparation, hybrid tool loop, and serving bridges on the inference
+host.
 
 Putting memory in the chat prompt forces the model to re-read it on every turn
-and mixes trusted memory state with untrusted conversation text. Native banks
-separate the two. The inference host prepares the authorized working set into
-attention KV and recurrent state, rechecks Aimee authority on every turn, and
-refuses service if Aimee denies the request or goes unreachable. You operate
-the model host and supply your own weights in exchange for keeping memory out
-of the prompt and off third-party inference APIs.
+and mixes trusted state with untrusted conversation text. Prepending dynamic
+recall at token 0 also busts the engine's KV prefix cache whenever recalled
+facts change. Aimee Native splits the prefix: static persona instructions
+(**Slot 0**) and optional Native CLI tool definitions (**Slot 1**) stay warm at
+the front of the bank, while turn-specific memory and prefetch context
+(**Slot 2**) attach only to the current request tail. You operate the model
+host and supply your own weights in exchange for keeping memory off third-party
+inference APIs.
+
+```mermaid
+flowchart LR
+  Client["Client or Agent Harness"] -->|"OpenAI API (no memory in messages)"| Bridge["aimee-native Bridge or vLLM Plugin"]
+  Bridge -->|"mTLS: /v1/native/primitive and /v1/native/tools"| Aimee["Aimee Server (:8743)"]
+  Bridge -->|"In-runtime [R]/[W] CLI calls (optional)"| Aimee
+  Bridge -->|"Slot 0+1 static bank + ephemeral Slot 2 tail"| Engine["Local Engine (Radiance, vLLM, llama.cpp, SGLang, MLX, Strata, Basalt)"]
+  Engine -->|"Text or SSE stream"| Client
+```
 
 ## Supported engines and models
 
-Six supported models share one Rust `InferenceEngine` interface and one Python
-`EngineClient` registry across seven inference engines:
+**Eight** supported models run across **seven** inference engines through one
+Rust `InferenceEngine` interface (`distribution/launcher/src/engine/`) and one
+Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
 | Engine | Subcommand | Native state mechanism | Install path |
 |---|---|---|---|
-| **Radiance** | `serve-radiance` | Named native banks (`/v1/native/banks`, `native_bank_id`) | Build Rust launcher from source (or model plugin) |
+| **Radiance** | `serve-radiance` | Named static banks (`/v1/native/banks`, `native_bank_id`) + ephemeral Slot 2 tail | Build Rust launcher from source (or model plugin) |
 | **vLLM** | `serve` | Dedicated attention and hybrid GDN native banks | Signed `v0.3.4` wheel bundle (or build from source) |
-| **`llama.cpp`** | `serve-llamacpp` | Slot state snapshots (`/slots/{id}?action=save\|restore`) | Build Rust launcher from source (or model plugin) |
-| **SGLang** | `serve-sglang` | RadixAttention KV and hybrid prefix tree | Build Rust launcher from source (or model plugin) |
+| **`llama.cpp`** | `serve-llamacpp` | Slot state snapshots (`/slots/{id}?action=save\|restore`) + ephemeral Slot 2 tail | Build Rust launcher from source (or model plugin) |
+| **SGLang** | `serve-sglang` | RadixAttention KV and hybrid prefix tree + ephemeral Slot 2 tail | Build Rust launcher from source (or model plugin) |
 | **MLX** | `serve-mlx` | `mlx_lm.server` unified-memory prompt cache (Apple Silicon) | Build Rust launcher from source (or model plugin) |
 | **Strata** | `serve-strata` | Memory and disk prefix cache for VRAM/RAM-split MoE | Build Rust launcher from source (or model plugin) |
 | **Basalt** | `serve-basalt` | Slot checkpoint and conversation cache (NVIDIA Blackwell) | Build Rust launcher from source (or model plugin) |
 
-| Model | Package and console command | Backends |
-|---|---|---|
-| Gemma4 E2B | `aimee-gemma4-e2b` | All 7 engines |
-| Gemma4 E4B | `aimee-gemma4-e4b` | All 7 engines |
-| Gemma4 12B | `aimee-gemma4-12b` | All 7 engines |
-| Gemma4 26B A4B | `aimee-gemma4-26b` | All 7 engines |
-| Qwen 3.8 27B | `aimee-qwen3-8-27b` | All 7 engines |
-| Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | All 7 engines (source build; not in `v0.3.4` wheels) |
+| Model | Adapter ID | Tool dialect | Multi-engine launcher (6 HTTP engines) | Dedicated vLLM plugin |
+|---|---|---|---|---|
+| Gemma4 E2B | `gemma4-e2b` | `Gemma4` | Supported | `aimee-gemma4-e2b` (in `v0.3.4` wheels) |
+| Gemma4 E4B | `gemma4-e4b` | `Gemma4` | Supported | `aimee-gemma4-e4b` (in `v0.3.4` wheels) |
+| Gemma4 12B | `gemma4-12b` | `Gemma4` | Supported | `aimee-gemma4-12b` (in `v0.3.4` wheels) |
+| Gemma4 26B A4B | `gemma4-26b` | `Gemma4` | Supported | `aimee-gemma4-26b` (in `v0.3.4` wheels) |
+| Qwen 3.8 27B | `qwen3-8-27b` | `QwenXml` | Supported | `aimee-qwen3-8-27b` (in `v0.3.4` wheels) |
+| Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+** | `aimee-qwen4-35b-a3b` (source build only) |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+** | Not packaged |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+** | Not packaged |
 
-Start with [Installation](docs/install.md) for step-by-step setup on any
-engine. Every engine requires an enrolled
+Start with [Installation](docs/install.md) for setup on any engine. Every
+engine requires an enrolled
 [Aimee v1.0.2](https://github.com/RakuenSoftware/aimee/releases/tag/v1.0.2)
 thin-client profile and locally supplied model weights. None requires a Go
 checkout or a second model on the Aimee server.
@@ -48,43 +62,52 @@ checkout or a second model on the Aimee server.
 
 | This repository | Aimee |
 |---|---|
-| Multi-engine native-memory launcher and model plugins | Authentication, enrollment, and revocation |
-| Local native-bank preparation and warm caches | Authoritative memory storage, revisions, and lifecycle |
-| Engine bridges (`serve`, `serve-radiance`, `serve-llamacpp`, `serve-sglang`, `serve-mlx`, `serve-strata`, `serve-basalt`) | Source selection (`POST /v1/native/primitive`) |
-| Historical research tools, benchmarks, and evidence | Application deployment and memory backend selection |
+| Multi-engine launcher, model plugins, and 5 model tool dialects | Authentication, enrollment, and revocation |
+| Local native-bank preparation, static Slot 0+1 caches, and ephemeral Slot 2 tail | Authoritative memory storage, revisions, and lifecycle |
+| In-runtime `[R]`/`[W]` CLI tool loop and `GET /v1/native/telemetry` | Source selection (`POST /v1/native/primitive`) and tool catalog (`POST /v1/native/tools`) |
+| Historical research tools, benchmarks, and archived evidence | Command execution (`POST /v1/commands/*`) and writes (`POST /v1/memory/store`) |
 
-Every turn rechecks source authority against Aimee over mTLS using the enrolled
-thin-client profile (`remote.conf`, `tls/client.crt`, `tls/client.key`, and
-`remote-ca.pem` when pinned). The runtime stores the profile path, not a copied
-token or private key.
+Every turn checks Aimee over mTLS using the enrolled thin-client profile
+(`remote.conf`, `tls/client.crt`, `tls/client.key`, and `remote-ca.pem` when
+pinned). The runtime stores the profile path, not a copied token or private
+key.
 
 These guarantees have clear edges:
 
-- **Fail closed on outage or denial.** If Aimee is unreachable or refuses
-  access, the bridge returns HTTP **503** rather than serving a stale bank.
+- **Authority outage behavior differs by runtime path.** Dedicated vLLM plugins
+  (`serve`) fail closed with HTTP **503** if Aimee is unreachable, denies
+  access, or enrollment changes. Multi-engine HTTP bridges (`serve-radiance`,
+  `serve-llamacpp`, `serve-sglang`, `serve-mlx`, `serve-strata`,
+  `serve-basalt`) degrade without Slot 2 memory recall instead of blocking
+  local inference: they reuse a cached static Slot 0+1 bank if warm to protect
+  the KV prefix cache, or forward without memory attached, and never inject
+  unverified Slot 2 records. See [Architecture](docs/architecture.md#authority-failure-behavior-by-deployment-path).
 - **Delivered data is visible to the model host.** Once Aimee releases a record
   to the inference host, local code cannot hide it from a compromised host, and
   revocation does not retract bytes already delivered.
 - **Qualification is per profile.** Passing CPU or protocol tests does not
-  qualify a GPU stack. Signed `v0.3.4` wheels are qualified on a single NVIDIA
-  RTX 5080 (CUDA 13.0, vLLM 0.30.0); Radiance 2.9.0 with Qwen4-35B-A3B has
-  bare-metal validation on dual RX 7900 XTX (`tp=2`). Other engine/model
-  combinations define the integration contract and need hardware qualification
-  before production deployment.
+  qualify a GPU stack. Signed `v0.3.4` vLLM wheels are qualified on a single
+  NVIDIA RTX 5080 (CUDA **13.0**, vLLM **0.30.0**). Bare-metal dual-RX 7900
+  XTX (`tp=2`) validation on Radiance covers Qwen4-35B-A3B (**2.9.0+**), Muse
+  Glimmer 1.5 30B (**2.11.0+**), and NemoChonk Nano 95B A7B (**2.11.0+**).
+  Other engine and model combinations define the integration contract and need
+  local hardware qualification before production deployment.
 
 ## Documentation
 
 | Task | Guide |
 |---|---|
-| Install the multi-engine launcher or signed v0.3.4 vLLM wheels | [Installation](docs/install.md) |
-| Compare all 7 engines and start SGLang, MLX, Strata, or Basalt | [Supported engines](docs/engines.md) |
-| Configure, run, and operate vLLM plugins | [vLLM plugin usage](docs/usage.md) |
-| Run all 6 models on Radiance | [Radiance guide](docs/radiance.md) |
+| Understand the 3-slot layout, prefix caching, and trust boundaries | [Architecture](docs/architecture.md) |
+| Enable `--native-tools`, 5 model dialects, hybrid read/write loop, and telemetry | [Native CLI tools](docs/native-tools.md) |
+| Install the multi-engine launcher or signed `v0.3.4` vLLM wheels | [Installation](docs/install.md) |
+| Compare all 7 engines, 8 models, and CLI flags | [Supported engines](docs/engines.md) |
+| Configure, run, and troubleshoot vLLM plugins | [vLLM plugin usage](docs/usage.md) |
+| Run all 8 models on Radiance (`serve-radiance`) | [Radiance guide](docs/radiance.md) |
 | Convert Qwen4-35B-A3B for Radiance and review `.252` benchmarks | [Radiance and Qwen4](docs/radiance-qwen4.md) |
-| Run all 6 models on `llama.cpp` (`llama-server`) | [`llama.cpp` guide](docs/llamacpp.md) |
-| Inspect the Aimee v1.0.2 `/v1/native/primitive` contract | [Aimee compatibility](docs/aimee-compatibility.md) |
+| Run all 8 models on `llama.cpp` (`serve-llamacpp`) | [`llama.cpp` guide](docs/llamacpp.md) |
+| Inspect Aimee v1.0.2 wire contracts (`/v1/native/primitive`, `/v1/native/tools`, commands) | [Aimee compatibility](docs/aimee-compatibility.md) |
 | Build from source, run test suites, and package wheels | [Development](docs/development.md) |
-| Review the signed v0.3.4 release and rollback procedure | [Release 0.3.4](docs/releases/0.3.4.md) |
+| Review the signed `v0.3.4` release and rollback procedure | [Release 0.3.4](docs/releases/0.3.4.md) |
 | Browse all maintained guides and research archives | [Documentation map](docs/README.md) |
 | Report a security issue or contribute | [Security](SECURITY.md), [Contributing](CONTRIBUTING.md) |
 

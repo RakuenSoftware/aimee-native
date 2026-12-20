@@ -1,25 +1,35 @@
 # Install Aimee Native
 
-Choose the installation path that matches your inference engine. Both paths
-enroll the inference host against **Aimee v1.0.2** first, then install either
+Choose the installation path that matches your inference engine. Every path
+enrolls the inference host against **Aimee v1.0.2** first, then installs either
 the Rust multi-engine launcher (for Radiance, `llama.cpp`, SGLang, MLX, Strata,
 or Basalt) or the signed `v0.3.4` vLLM model plugins.
 
+```mermaid
+flowchart TD
+  Enroll["Step 1: Enroll host with aimee thin client (mTLS)"]
+  Enroll --> Choice{"Which inference engine?"}
+  Choice -->|"Radiance, llama.cpp, SGLang, MLX, Strata, Basalt (all 8 models)"| PathA["Path A: Build Rust aimee-native binary (distribution/launcher)"]
+  Choice -->|"Unmodified vLLM 0.30.0 (5 models on RTX 5080 / CUDA 13.0)"| PathB["Path B: Install signed v0.3.4 offline wheel bundle"]
+  Choice -->|"Unmodified vLLM 0.30.0 with Qwen4-35B-A3B or custom build (6 models)"| Dev["Build vLLM model wheels from source (docs/development.md)"]
+```
+
 | Path | Engine | Install artifact | Qualification status |
 |---|---|---|---|
-| **Path A: Multi-engine launcher** | Radiance, `llama.cpp`, SGLang, MLX, Strata, Basalt | `aimee-native` Rust binary built from `distribution/launcher` | Radiance **2.9.0** + Qwen4-35B-A3B validated on dual RX 7900 XTX (`tp=2`); other engines require local qualification |
-| **Path B: vLLM model plugins** | Unmodified vLLM **0.30.0** | Signed `v0.3.4` offline wheel bundle (5 model plugins + runtime + GGUF loader) | Qualified on single NVIDIA RTX 5080 (CUDA **13.0**, Torch **2.13.0**) |
+| **Path A: Multi-engine launcher** | Radiance, `llama.cpp`, SGLang, MLX, Strata, Basalt | `aimee-native` Rust binary built from `distribution/launcher` (supports all **8** models) | Dual RX 7900 XTX (`tp=2`) validated on Radiance for Qwen4-35B-A3B (**2.9.0+**), Muse Glimmer 1.5 30B (**2.11.0+**), and NemoChonk Nano 95B A7B (**2.11.0+**); other pairs need local qualification |
+| **Path B: vLLM model plugins** | Unmodified vLLM **0.30.0** | Signed `v0.3.4` offline wheel bundle (**5** model plugins + runtime + GGUF loader) | Qualified on single NVIDIA RTX 5080 (CUDA **13.0**, Torch **2.13.0**) |
 
 ## Prerequisites for both paths
 
-- **Aimee v1.0.2 or newer with `/v1/native/primitive`.** Aimee 0.4.6 does not
-  expose this endpoint.
-- **The `aimee` thin client on the inference host.** You use it once to enroll
+- **Aimee v1.0.2 or newer with `/v1/native/primitive`.** Aimee **0.4.6** lacks
+  this endpoint. Optional `--native-tools` features also require
+  `/v1/native/tools`, `/v1/commands/*`, and `/v1/memory/store`.
+- **The `aimee` thin client on the inference host.** You run it once to enroll
   the host and obtain its mTLS identity.
-- **Local model weights and tokenizer.** Weights are never bundled in this
-  repository or in release archives.
-- **Target OS:** Linux x86-64 for vLLM and Radiance; macOS Apple Silicon is
-  supported for `serve-mlx` and `serve-llamacpp` when built from source.
+- **Local model weights and tokenizer.** Weights never ship in this repository
+  or in release archives.
+- **Target OS:** Linux x86-64 for vLLM and Radiance; macOS Apple Silicon works
+  for `serve-mlx` and `serve-llamacpp` when built from source.
 
 ## Step 1: Enroll the inference host with Aimee
 
@@ -50,12 +60,12 @@ service must own those files.
 Use this path for **Radiance** (`serve-radiance`), **`llama.cpp`**
 (`serve-llamacpp`), **SGLang** (`serve-sglang`), **MLX** (`serve-mlx`),
 **Strata** (`serve-strata`), or **Basalt** (`serve-basalt`). One binary serves
-all six HTTP-bridged engines across all six supported models.
+all **6** HTTP-bridged engines across all **8** supported models.
 
 ### Requirements
 
 - **Rust 1.98.1** (pinned in `rust-toolchain.toml`) and a C compiler.
-- A running upstream inference server (for example Radiance 2.9.0 on `:8000`,
+- A running upstream inference server (for example Radiance on `:8000`,
   `llama-server` on `:8080`, or SGLang on `:30000`).
 
 ### 1. Build and install `aimee-native`
@@ -90,16 +100,26 @@ For a user-level installation, omit `sudo` and point `--root` and
 `--aimee-home` explicitly avoids ambiguity with `AIMEE_HOME` and
 `AIMEE_PROFILE`.
 
+Check enrollment status and test a live primitive fetch before starting an
+engine bridge:
+
+```sh
+aimee-native --root /var/lib/aimee-native doctor
+aimee-native --root /var/lib/aimee-native fetch-primitive "health check" --limit-tokens 256
+```
+
 ### 3. Start and verify the bridge
 
-For **Radiance** (default upstream `http://127.0.0.1:8000`):
+For **Radiance** (default upstream `http://127.0.0.1:8000`; add
+`--native-tools` to enable Slot 1 CLI tools and the hybrid read/write loop):
 
 ```sh
 aimee-native --root /var/lib/aimee-native serve-radiance \
   --listen 127.0.0.1:8001 \
   --radiance-url http://127.0.0.1:8000 \
   --model qwen4-unbound-iq6r \
-  --store all
+  --store all \
+  --native-tools
 ```
 
 For **`llama.cpp`** (default upstream `http://127.0.0.1:8080`, started with
@@ -115,27 +135,30 @@ aimee-native --root /var/lib/aimee-native serve-llamacpp \
   --store all
 ```
 
-Check health and model listing through the bridge:
+Check health, model listing, and live native telemetry through the bridge:
 
 ```sh
 curl -sf http://127.0.0.1:8001/health
 curl -sf http://127.0.0.1:8001/v1/models
+curl -sf http://127.0.0.1:8001/v1/native/telemetry
 ```
 
-Next, follow the guide for your engine:
+Next, follow the guide for your engine or feature:
 
-- **Radiance (all 6 models):** [Radiance guide](radiance.md) and
+- **Radiance (all 8 models):** [Radiance guide](radiance.md) and
   [Qwen4-35B-A3B recipe and validation](radiance-qwen4.md)
-- **`llama.cpp`:** [`llama.cpp` guide](llamacpp.md)
+- **`llama.cpp` (all 8 models):** [`llama.cpp` guide](llamacpp.md)
 - **SGLang, MLX, Strata, or Basalt:** [Supported engines](engines.md)
+- **In-runtime CLI tools and dialects:** [Native CLI tools](native-tools.md)
 
 ---
 
 ## Path B: Install the signed vLLM model plugins (`v0.3.4`)
 
-Use this path when **unmodified vLLM 0.30.0** serves one of the five models
+Use this path when **unmodified vLLM 0.30.0** serves one of the **5** models
 shipped in release `v0.3.4`. (`aimee-qwen4-35b-a3b` is available in source
-builds via [Development](development.md) and is not in the `v0.3.4` bundle.)
+builds via [Development](development.md) and is not in the `v0.3.4` bundle.
+`muse-glimmer-1.5-30b` and `nemochonk-nano-95b` run through Path A.)
 
 ### Qualified runtime
 
@@ -146,7 +169,7 @@ Release **v0.3.4** is qualified on:
   **2.13.0+cu130**, vLLM **0.30.0**, Triton **3.7.1**, Transformers **5.22.1**,
   GGUF **0.19.0**
 
-Other public vLLM versions are rejected at startup. Release v0.3.4 does not
+Other public vLLM versions are rejected at startup. Release `v0.3.4` does not
 qualify ROCm, concurrent requests, streaming, prefix caching, model
 compilation, speculative decoding, or multimodal input.
 
@@ -182,7 +205,7 @@ python3 release-bundle.py download \
   --expected-version 0.3.4
 ```
 
-The bundle contains all five `v0.3.4` model wheels, `aimee-native-runtime`,
+The bundle contains all **5** `v0.3.4` model wheels, `aimee-native-runtime`,
 `vllm-gguf-plugin` (`0.0.5+triton`), the reproducible source ZIP, and licenses.
 
 ### 3. Prepare the Python 3.12 and vLLM environment
@@ -214,8 +237,8 @@ python3 release-bundle.py install \
 ```
 
 This command re-verifies the manifest signature and every wheel hash, installs
-all seven wheels offline, and runs `pip check`. All five model plugins are
-co-installable and share one `aimee-native-runtime`, but each serving process
+all **7** wheels offline, and runs `pip check`. All **5** model plugins are
+co-installable and share one `aimee-native-runtime`, while each serving process
 loads exactly one model command:
 
 | Model | Installed command | Qualified GGUF profile |
@@ -247,9 +270,9 @@ Next, follow [vLLM plugin usage](usage.md) to write `serving.json`, set
 
 - **Multi-engine launcher:** Stop the systemd service, rebuild
   `target/release/aimee-native`, replace `/usr/local/bin/aimee-native`, and
-  start the service again. Bank IDs are deterministic hashes of the model,
-  instructions, and record revisions; the upstream engine re-warms any missing
-  bank on the next request.
+  start the service again. Static bank IDs (`aimee-static-<20-hex>`) are
+  deterministic hashes of the model, instructions, and tool-bank digest; the
+  upstream engine re-warms any missing bank on the next request.
 - **vLLM plugins:** Stop the running model first. Keep the previous verified
   bundle directory, virtual environment, `serving.json`, and instance root
   intact. Install the new verified bundle into a fresh virtual environment,
@@ -262,4 +285,4 @@ Next, follow [vLLM plugin usage](usage.md) to write `serving.json`, set
   different models, checkpoints, or precision profiles.
 
 See [Release 0.3.4](releases/0.3.4.md) for the full release manifest and
-[Development](development.md) to build all six model wheels from source.
+[Development](development.md) to build all **6** model wheels from source.

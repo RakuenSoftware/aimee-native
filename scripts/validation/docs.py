@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = (
     'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'docs/README.md',
+    'docs/architecture.md', 'docs/native-tools.md',
     'docs/install.md', 'docs/engines.md', 'docs/usage.md',
     'docs/radiance.md', 'docs/radiance-qwen4.md', 'docs/llamacpp.md',
     'docs/aimee-compatibility.md', 'docs/development.md',

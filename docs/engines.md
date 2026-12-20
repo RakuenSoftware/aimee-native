@@ -1,30 +1,88 @@
-# Supported inference engines
+# Supported inference engines and models
 
-All six supported models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
-`gemma4-26b`, `qwen3-8-27b`, and `qwen4-35b-a3b`) share one Rust
-`InferenceEngine` interface (`distribution/launcher/src/engine/`) and one
+**Eight** supported models run across **seven** inference engines through one
+Rust `InferenceEngine` trait (`distribution/launcher/src/engine/`) and one
 Python `EngineClient` registry (`aimee_native_runtime.engines`).
 
 If you have not enrolled the host or built `aimee-native` yet, start with
 [Installation](install.md).
 
-## Engine matrix
+## Shared engine architecture
 
-| Engine | Subcommand | Default upstream | Prefix or state mechanism | Target hardware |
-|---|---|---|---|---|
-| **vLLM** | `serve` | Built-in worker | Custom attention and hybrid GDN native banks | Single-GPU CUDA / ROCm |
-| **Radiance** | `serve-radiance` | `http://127.0.0.1:8000` | Named native banks (`/v1/native/banks`, `native_bank_id`) | ROCm / multi-GPU (`tp=2`) |
-| **`llama.cpp`** | `serve-llamacpp` | `http://127.0.0.1:8080` | Slot state snapshots (`/slots/{id}?action=save\|restore`) | CUDA, ROCm, Vulkan, Metal, CPU |
-| **SGLang** | `serve-sglang` | `http://127.0.0.1:30000` | RadixAttention KV and hybrid prefix tree | Multi-GPU CUDA / ROCm |
-| **MLX** | `serve-mlx` | `http://127.0.0.1:8080` | `mlx_lm.server` unified-memory prompt cache | Apple Silicon (macOS Metal) |
-| **Strata** | `serve-strata` | `http://127.0.0.1:8080` | Memory and disk prefix cache for VRAM/RAM-split MoE | NVIDIA, AMD, Intel Arc, Apple Silicon |
-| **Basalt** | `serve-basalt` | `http://127.0.0.1:8080` | Slot checkpoint and conversation cache (Blackwell NVFP4) | NVIDIA Blackwell (RTX 50-series / CUDA 13) |
+One HTTP bridge (`http_bridge.rs`) handles Aimee mTLS lookups, Slot 0+1 static
+fallback caching, ephemeral Slot 2 tail attachment, volatile billing-header
+stripping, short-utility request bypass, and the hybrid native CLI tool loop
+for all six proxy-based engines. Four automatic prefix-caching engines share a
+single declarative `PrefixCacheEngine`:
 
-Every engine enforces the same Aimee authority rules: mTLS thin-client checks
-on every turn (fail-closed HTTP **503**), `--store user|kb|all` (default
-`all`), `--limit-tokens` in **64..=8192**, `X-Aimee-Persona` and
-`X-Aimee-Role` header forwarding, front-loaded `instructions`, compacted
-tool-loop hint fallback, and `session_start` baseline recall.
+```mermaid
+flowchart TB
+  CLI["aimee-native CLI or dedicated model plugin (aimee-model-client)"]
+  CLI --> Trait["InferenceEngine trait (engine/mod.rs)"]
+
+  Trait --> Vllm["VllmEngine (serve) -> AimeeWorker + model_broker.rs"]
+  Trait --> Bridge["Shared OpenAI HTTP Bridge (engine/http_bridge.rs)"]
+
+  Bridge --> Rad["RadianceEngine (serve-radiance) -> /v1/native/banks"]
+  Bridge --> Llama["LlamaCppEngine (serve-llamacpp) -> /slots/id save/restore"]
+  Bridge --> PC["PrefixCacheEngine (engine/prefix_cache.rs)"]
+
+  PC --> SG["SGLang (:30000)"]
+  PC --> MLX["MLX (:8080)"]
+  PC --> ST["Strata (:8080)"]
+  PC --> BA["Basalt (:8080)"]
+```
+
+## Engine comparison matrix
+
+| Engine | Subcommand | Default upstream | Prefix or state mechanism | Authority outage behavior | Target hardware |
+|---|---|---|---|---|---|
+| **vLLM** | `serve` | Built-in worker | Custom attention and hybrid GDN native banks | Fail closed (**HTTP 503**) | Single-GPU CUDA / ROCm |
+| **Radiance** | `serve-radiance` | `http://127.0.0.1:8000` | Named static banks (`/v1/native/banks`, `native_bank_id`) + ephemeral Slot 2 tail | Degrades without Slot 2 recall (reuses cached Slot 0+1) | ROCm / multi-GPU (`tp=2`) |
+| **`llama.cpp`** | `serve-llamacpp` | `http://127.0.0.1:8080` | Slot `.bin` snapshots (`/slots/{id}?action=save\|restore`) + ephemeral Slot 2 tail | Degrades without Slot 2 recall (reuses cached Slot 0+1) | CUDA, ROCm, Vulkan, Metal, CPU |
+| **SGLang** | `serve-sglang` | `http://127.0.0.1:30000` | RadixAttention KV and hybrid prefix tree + ephemeral Slot 2 tail | Degrades without Slot 2 recall (reuses cached Slot 0+1) | Multi-GPU CUDA / ROCm |
+| **MLX** | `serve-mlx` | `http://127.0.0.1:8080` | `mlx_lm.server` unified-memory prompt cache + ephemeral Slot 2 tail | Degrades without Slot 2 recall (reuses cached Slot 0+1) | Apple Silicon (macOS Metal) |
+| **Strata** | `serve-strata` | `http://127.0.0.1:8080` | Memory and disk prefix cache for VRAM/RAM-split MoE + ephemeral Slot 2 tail | Degrades without Slot 2 recall (reuses cached Slot 0+1) | NVIDIA, AMD, Intel Arc, Apple Silicon |
+| **Basalt** | `serve-basalt` | `http://127.0.0.1:8080` | Slot checkpoint and conversation cache (Blackwell NVFP4) + ephemeral Slot 2 tail | Degrades without Slot 2 recall (reuses cached Slot 0+1) | NVIDIA Blackwell (RTX 50-series / CUDA 13) |
+
+## Model matrix across engines
+
+| Model | Adapter ID (`SUPPORTED_MODELS`) | Architecture | Tool dialect | vLLM plugin | Recorded hardware validation |
+|---|---|---|---|---|---|
+| Gemma4 E2B | `gemma4-e2b` | Attention + shared KV layers | `Gemma4` | `aimee-gemma4-e2b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
+| Gemma4 E4B | `gemma4-e4b` | Attention + shared KV layers | `Gemma4` | `aimee-gemma4-e4b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
+| Gemma4 12B | `gemma4-12b` | Sliding + global Attention | `Gemma4` | `aimee-gemma4-12b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
+| Gemma4 26B A4B | `gemma4-26b` | MoE sliding + global Attention | `Gemma4` | `aimee-gemma4-26b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`) |
+| Qwen 3.8 27B | `qwen3-8-27b` | Hybrid Attention + Gated DeltaNet | `QwenXml` | `aimee-qwen3-8-27b` (`v0.3.4`) | RTX 5080 (vLLM `v0.3.4`), RX 7900 XTX (`Q4_K_M`) |
+| Qwen4 35B A3B | `qwen4-35b-a3b` | Hybrid MoE Attention + GDN + PLE | `QwenXml` | `aimee-qwen4-35b-a3b` (source build) | Dual RX 7900 XTX (`tp=2`, Radiance **2.9.0+**) |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | Not packaged | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | Not packaged | Dual RX 7900 XTX (`tp=2`, Radiance **2.11.0+**) |
+
+Unvalidated engine and model pairs define the integration contract and require
+hardware qualification on your target stack before production use.
+
+## Shared behavior across all HTTP-bridged engines
+
+Every proxy engine running on `http_bridge.rs` enforces the same core contract:
+
+- **Three-slot static/ephemeral split:** Slot 0 (`instructions`) and Slot 1
+  (Native CLI Tool Bank) warm once per model as an immutable prefix (up to
+  **8** warm banks per model in LRU order). Dynamic Slot 2 (`records` plus
+  resolved prefetch context) attaches ephemerally as `<aimee-memory>` on the
+  current request tail only. See [Architecture](architecture.md).
+- **Memory selection controls:** `--store user|kb|all` (default `all`),
+  `--limit-tokens` in **64..=8192** (default **6,144**), compacted tool-loop
+  hint fallback (`user` -> `assistant` -> `tool` -> `system` -> `prompt`), and
+  `session_start` baseline recall when a lexical query returns zero records.
+- **Context headers and inference:** Forwards `X-Aimee-Persona`,
+  `X-Aimee-Role`, `X-Aimee-Project`, `X-Aimee-Workspace`, `X-Aimee-Cwd`,
+  `X-Aimee-Native-Tools`, and `X-Aimee-Native-Budget`, and infers missing
+  `project`/`cwd` from working-directory lines in messages.
+- **Prefix-cache protections:** Strips volatile `x-anthropic-billing-header:`
+  lines from `system`/`developer` messages, skips injection on short
+  non-thinking utility requests (`reasoning_effort: "none"`, no `tools`,
+  `max_tokens` in **1..=512**), and exposes `GET /v1/native/telemetry`,
+  `GET /v1/models`, `GET /health`, and `GET /v1/health`.
 
 ## Quick start for prefix-caching engines
 
@@ -74,6 +132,22 @@ aimee-native --root /var/lib/aimee-native serve-basalt \
   --upstream-url http://127.0.0.1:8080 \
   --store all
 ```
+
+### Prefix-cache CLI flags (`serve-sglang`, `serve-mlx`, `serve-strata`, `serve-basalt`)
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--listen` | `127.0.0.1:8001` | Local OpenAI-compatible HTTP ingress address |
+| `--upstream-url` | `:30000` (SGLang), `:8080` (MLX, Strata, Basalt) | Upstream inference server base URL |
+| `--model` | none | Fallback model ID when omitted from a chat request body |
+| `--limit-tokens` | `6144` | Token budget requested from `/v1/native/primitive` (**64..=8192**) |
+| `--store` | `all` | Memory store scope: `all`, `user`, or `kb` |
+| `--no-warm-on-cold` | `false` | Skip the 1-token cold prefix warm-up call and warm lazily on turn 1 |
+
+To enable Slot 1 Native CLI tools on a prefix-caching engine or `llama.cpp`,
+send `X-Aimee-Native-Tools: true` (and optional `X-Aimee-Native-Budget`) per
+request, or use `--native-tools` on `serve-radiance`. See
+[Native CLI tools](native-tools.md).
 
 ## Engine-specific guides
 
