@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -98,6 +98,7 @@ pub struct BankState {
     lru: ModelBankLru,
     verified_at: HashMap<(String, String), Instant>,
     bank_tokens: HashMap<(String, String), u64>,
+    prepare_locks: HashMap<(String, String), Arc<Mutex<()>>>,
     verify_ttl: Duration,
 }
 
@@ -117,8 +118,16 @@ impl BankState {
             lru: ModelBankLru::with_capacity(max_warm_per_model),
             verified_at: HashMap::new(),
             bank_tokens: HashMap::new(),
+            prepare_locks: HashMap::new(),
             verify_ttl,
         }
+    }
+
+    fn prepare_lock(&mut self, model: &str, bank_id: &str) -> Arc<Mutex<()>> {
+        self.prepare_locks
+            .entry((model.to_string(), bank_id.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn contains(&self, model: &str, bank_id: &str) -> bool {
@@ -173,6 +182,7 @@ impl BankState {
         for old_id in &evicted {
             self.verified_at.remove(&(model.to_string(), old_id.clone()));
             self.bank_tokens.remove(&(model.to_string(), old_id.clone()));
+            self.prepare_locks.remove(&(model.to_string(), old_id.clone()));
         }
         evicted
     }
@@ -199,6 +209,18 @@ fn ensure_bank_prepared(
         log_label,
     } = spec;
     let base = radiance_url.trim_end_matches('/');
+    // Fast path: already warm and verified within TTL.
+    let bank_lock = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains(model, &bank_id) && guard.recently_verified(model, &bank_id) {
+            guard.lru.touch(model, &bank_id);
+            return Ok(bank_id);
+        }
+        guard.prepare_lock(model, &bank_id)
+    };
+    // Singleflight per (model, bank_id): serialize concurrent cold-start/reverify
+    // prepares so simultaneous turns never race to POST /v1/native/banks twice.
+    let _singleflight = bank_lock.lock().unwrap_or_else(|e| e.into_inner());
     let (already_warm, fresh) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let warm = guard.contains(model, &bank_id);

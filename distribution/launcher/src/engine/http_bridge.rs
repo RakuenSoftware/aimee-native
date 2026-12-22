@@ -233,8 +233,12 @@ fn extract_project_hint(body: &Value) -> (Option<String>, Option<String>) {
         "working directory:",
         "project directory:",
         "project root:",
+        "workspace root:",
         "active workspace:",
         "workspace:",
+        "repository:",
+        "repo:",
+        "cwd:",
     ];
     for msg in messages {
         let texts: Vec<&str> = match msg.get("content") {
@@ -256,8 +260,8 @@ fn extract_project_hint(body: &Value) -> (Option<String>, Option<String>) {
                     if lower.starts_with(prefix) {
                         let raw_path = trimmed[prefix.len()..]
                             .trim()
-                            .trim_matches(['`', '"', '\''])
-                            .trim_end_matches('/');
+                            .trim_matches(['`', '"', '\'', '<', '>'])
+                            .trim_end_matches(['/', '.', ',', ';', ')']);
                         if !raw_path.is_empty() && raw_path.len() <= 512 {
                             let repo_path = raw_path
                                 .split("/.aimee/worktrees/")
@@ -589,12 +593,12 @@ fn check_context_headroom(
     }
 
     // When a client has already clamped `max_tokens` below minimum viable
-    // reasoning headroom on a near-full conversation (>= 80% of max_model_len),
+    // reasoning headroom on a near-full conversation (>= 70% of max_model_len),
     // forwarding the starved turn only produces reasoning-only `finish=length`
-    // continuation loops (`max_tokens=1186` -> `1024` -> abort after 2 retries).
+    // continuation loops (`max_tokens=3899` -> `1186` -> `1024` -> abort after 2 retries).
     // Return HTTP 400 `context_length_exceeded` so the client compacts cleanly.
     if !skip_injection
-        && total_prompt_tokens >= max_model_len.saturating_mul(4) / 5
+        && total_prompt_tokens >= max_model_len.saturating_mul(7) / 10
         && let Some(req_max) = requested_max_tokens
         && req_max > 0
         && req_max < MIN_COMPLETION_HEADROOM_TOKENS
@@ -2032,7 +2036,7 @@ mod tests {
         let hits_bg = tokenize_hits.clone();
 
         std::thread::spawn(move || {
-            for mut req in upstream.incoming_requests().take(4) {
+            for mut req in upstream.incoming_requests().take(5) {
                 let mut raw = Vec::new();
                 req.as_reader().read_to_end(&mut raw).unwrap();
                 let hit = hits_bg.fetch_add(1, Ordering::SeqCst);
@@ -2040,6 +2044,7 @@ mod tests {
                     0 => 259950,
                     1 => 252242,
                     2 => 247344,
+                    3 => 207706,
                     _ => 200000,
                 };
                 let resp = serde_json::to_vec(&json!({
@@ -2148,6 +2153,27 @@ mod tests {
         assert!(err3.contains("max_tokens=1186"));
         assert_eq!(tokenize_hits.load(Ordering::SeqCst), 3);
 
+        // Client-starved continuation at 79.2% context (207706 + 1976 = 209682 >= 70% of 262144)
+        // with max_tokens=3899 < 4096 must also trigger HTTP 400 context_length_exceeded.
+        let starved_79pct = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 3899,
+            "messages": [{"role": "user", "content": "continue"}]
+        });
+        let err4 = check_context_headroom(
+            &http,
+            &base,
+            "nemochonk-nano-95b",
+            &starved_79pct,
+            500_000,
+            1976,
+            false,
+            Some(&state),
+        )
+        .unwrap_err();
+        assert!(err4.contains("max_tokens=3899"));
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 4);
+
         // Large-byte turn that actually fits comfortably (200000 + 1976 = 201976 -> 60168 left):
         // allowed cleanly.
         let healthy_large_body = json!({
@@ -2168,6 +2194,6 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 5);
     }
 }
