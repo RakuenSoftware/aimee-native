@@ -587,6 +587,22 @@ fn check_context_headroom(
             "This model's maximum context length is {max_model_len} tokens. However, your messages resulted in {total_prompt_tokens} tokens ({prompt_tokens} prompt + {bank_tokens} native bank), leaving only {remaining} tokens for completion (minimum required is {required_headroom})."
         ));
     }
+
+    // When a client has already clamped `max_tokens` below minimum viable
+    // reasoning headroom on a near-full conversation (>= 80% of max_model_len),
+    // forwarding the starved turn only produces reasoning-only `finish=length`
+    // continuation loops (`max_tokens=1186` -> `1024` -> abort after 2 retries).
+    // Return HTTP 400 `context_length_exceeded` so the client compacts cleanly.
+    if !skip_injection
+        && total_prompt_tokens >= max_model_len.saturating_mul(4) / 5
+        && let Some(req_max) = requested_max_tokens
+        && req_max > 0
+        && req_max < MIN_COMPLETION_HEADROOM_TOKENS
+    {
+        return Err(format!(
+            "This model's maximum context length is {max_model_len} tokens. However, your messages resulted in {total_prompt_tokens} tokens ({prompt_tokens} prompt + {bank_tokens} native bank) and requested max_tokens={req_max} is below the minimum viable completion headroom ({MIN_COMPLETION_HEADROOM_TOKENS})."
+        ));
+    }
     Ok(())
 }
 
@@ -2016,13 +2032,14 @@ mod tests {
         let hits_bg = tokenize_hits.clone();
 
         std::thread::spawn(move || {
-            for mut req in upstream.incoming_requests().take(3) {
+            for mut req in upstream.incoming_requests().take(4) {
                 let mut raw = Vec::new();
                 req.as_reader().read_to_end(&mut raw).unwrap();
                 let hit = hits_bg.fetch_add(1, Ordering::SeqCst);
                 let count = match hit {
                     0 => 259950,
                     1 => 252242,
+                    2 => 247344,
                     _ => 200000,
                 };
                 let resp = serde_json::to_vec(&json!({
@@ -2107,6 +2124,30 @@ mod tests {
         assert!(err2.contains("minimum required is 9902"));
         assert_eq!(tokenize_hits.load(Ordering::SeqCst), 2);
 
+        // Client-starved continuation turn (247344 + 1976 = 249320 >= 80% of 262144,
+        // remaining 12824 >= 4096, yet client clamped max_tokens=1186 < 4096):
+        // rejected with 400 context_length_exceeded so OpenCode triggers auto-compaction
+        // instead of burning two 1186/1024-token reasoning continuations and aborting.
+        let starved_continuation = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 1186,
+            "messages": [{"role": "user", "content": "continue"}]
+        });
+        let err3 = check_context_headroom(
+            &http,
+            &base,
+            "nemochonk-nano-95b",
+            &starved_continuation,
+            500_000,
+            1976,
+            false,
+            Some(&state),
+        )
+        .unwrap_err();
+        assert!(err3.contains("maximum context length is 262144 tokens"));
+        assert!(err3.contains("max_tokens=1186"));
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 3);
+
         // Large-byte turn that actually fits comfortably (200000 + 1976 = 201976 -> 60168 left):
         // allowed cleanly.
         let healthy_large_body = json!({
@@ -2127,6 +2168,6 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 4);
     }
 }
