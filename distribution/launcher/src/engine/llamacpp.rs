@@ -10,8 +10,9 @@
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
     InferenceEngine, LlamaCppArgs, MemoryPolicy, ModelBankLru, attach_ephemeral_slot2_tail,
-    compute_bank_identity, format_memory_text,
+    compute_bank_identity, format_memory_text, prepend_system_prefix,
 };
+pub use super::render_bank_prefix;
 use crate::Config;
 use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
@@ -33,6 +34,8 @@ pub struct LlamaCppServeOptions {
     pub slot_save_dir: Option<PathBuf>,
     pub limit_tokens: u32,
     pub store: String,
+    pub native_tools: bool,
+    pub native_budget_tokens: u32,
 }
 
 /// `llama.cpp` (`llama-server`) backend implementing the shared [`InferenceEngine`] interface.
@@ -49,15 +52,22 @@ impl LlamaCppEngine {
     pub fn from_args(args: LlamaCppArgs, fallback_model: Option<String>) -> Self {
         Self {
             options: LlamaCppServeOptions {
-                listen: args.listen,
+                listen: args.common.listen,
                 llamacpp_url: args.llamacpp_url,
-                default_model: args.model.or(fallback_model),
+                default_model: args.common.model.or(fallback_model),
                 slot_id: args.slot_id,
                 slot_save_dir: args.slot_save_dir,
-                limit_tokens: args.limit_tokens,
-                store: args.store,
+                limit_tokens: args.common.limit_tokens,
+                store: args.common.store,
+                native_tools: args.common.native_tools,
+                native_budget_tokens: args.common.native_budget_tokens,
             },
         }
+    }
+
+    fn policy(&self) -> Result<MemoryPolicy> {
+        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
     }
 }
 
@@ -67,7 +77,7 @@ impl InferenceEngine for LlamaCppEngine {
     }
 
     fn validate(&self) -> Result<()> {
-        let _ = MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?;
+        let _ = self.policy()?;
         ensure!(
             !self.options.listen.trim().is_empty(),
             "llama.cpp listen address must be non-empty"
@@ -98,11 +108,6 @@ pub fn bank_filename(bank_id: &str) -> Result<String> {
     Ok(format!("{bank_id}.bin"))
 }
 
-/// Canonical system-turn prefix warmed into the llama.cpp slot.
-pub fn render_bank_prefix(memory_text: &str) -> String {
-    format!("Authoritative memory:\n{memory_text}")
-}
-
 /// Attach `id_slot`, `cache_prompt: true`, and the canonical bank prefix to the
 /// internal upstream chat request sent to `llama-server` so its prefix cache
 /// hits 100% of the restored slot tokens without re-prefilling them.
@@ -110,33 +115,8 @@ pub fn attach_bank_to_request(body: &mut Value, bank_prefix: &str, slot_id: u32)
     if let Some(obj) = body.as_object_mut() {
         obj.insert("id_slot".into(), json!(slot_id));
         obj.insert("cache_prompt".into(), json!(true));
-        if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-            let merge_existing = msgs
-                .first()
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                == Some("system")
-                && msgs
-                    .first()
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                    .is_some();
-            if merge_existing {
-                if let Some(first) = msgs.first_mut()
-                    && let Some(existing) = first.get("content").and_then(Value::as_str)
-                {
-                    let merged = if existing.trim().is_empty() {
-                        bank_prefix.to_string()
-                    } else {
-                        format!("{bank_prefix}\n\n{existing}")
-                    };
-                    first["content"] = Value::String(merged);
-                }
-            } else {
-                msgs.insert(0, json!({"role": "system", "content": bank_prefix}));
-            }
-        }
     }
+    prepend_system_prefix(body, bank_prefix);
 }
 
 pub struct SlotBankState {
@@ -207,11 +187,7 @@ pub fn sync_bank_with_llamacpp(
     primitive: &Primitive,
 ) -> Result<Option<(String, String)>> {
     let base = llamacpp_url.trim_end_matches('/');
-    let has_instructions = primitive
-        .instructions
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if primitive.records.is_empty() && !has_instructions {
+    if primitive.is_empty() {
         return Ok(None);
     }
 
@@ -220,14 +196,17 @@ pub fn sync_bank_with_llamacpp(
     let bank_prefix = render_bank_prefix(&format_memory_text(primitive));
 
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_resident(model, &bank_id) {
             guard.touch(model, &bank_id);
             return Ok(Some((bank_id, bank_prefix)));
         }
     }
 
-    let was_saved = state.lock().unwrap().is_saved(model, &bank_id);
+    let was_saved = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_saved(model, &bank_id);
     if was_saved {
         let restore = http
             .post(format!("{base}/slots/{slot_id}?action=restore"))
@@ -236,10 +215,16 @@ pub fn sync_bank_with_llamacpp(
         if let Ok(resp) = restore
             && resp.status().is_success()
         {
-            state.lock().unwrap().touch(model, &bank_id);
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .touch(model, &bank_id);
             return Ok(Some((bank_id, bank_prefix)));
         }
-        state.lock().unwrap().remove(model, &bank_id);
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model, &bank_id);
     }
 
     // Cold prepare: warm the slot with the canonical bank prefix and snapshot its state.
@@ -286,7 +271,10 @@ pub fn sync_bank_with_llamacpp(
         bank_prefix.len()
     );
 
-    let evicted = state.lock().unwrap().record_and_evict(model, bank_id.clone());
+    let evicted = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_and_evict(model, bank_id.clone());
     for old_id in evicted {
         remove_saved_file(slot_save_dir, &old_id);
     }
@@ -322,15 +310,7 @@ impl BridgeBackend for LlamaCppBridgeBackend {
         primitive: &Primitive,
         body: &mut Value,
     ) -> Result<()> {
-        let static_only = Primitive {
-            schema: primitive.schema,
-            instructions: primitive.instructions.clone(),
-            tool_bank: primitive.tool_bank.clone(),
-            tool_bank_digest: primitive.tool_bank_digest.clone(),
-            prefetch_hints: Vec::new(),
-            prefetch_context: None,
-            records: Vec::new(),
-        };
+        let static_only = primitive.static_only();
         if let Some((_bank_id, bank_prefix)) = sync_bank_with_llamacpp(
             http,
             self.opts.llamacpp_url.trim_end_matches('/'),
@@ -349,7 +329,8 @@ impl BridgeBackend for LlamaCppBridgeBackend {
 
 /// Serve an OpenAI-compatible native-memory bridge in front of `llama-server`.
 pub fn serve_llamacpp(connection: Config, opts: LlamaCppServeOptions) -> Result<()> {
-    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?;
+    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
@@ -575,6 +556,8 @@ mod tests {
             slot_save_dir: Some(PathBuf::from("/var/lib/aimee-native/slots")),
             limit_tokens: 4096,
             store: "all".into(),
+            native_tools: true,
+            native_budget_tokens: 16384,
         });
         assert_eq!(valid.name(), "llamacpp");
         assert!(valid.validate().is_ok());

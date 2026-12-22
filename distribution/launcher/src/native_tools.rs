@@ -8,13 +8,11 @@
 //! `POST /v1/commands/<group>.<verb>` with `{"for_model": true}`.
 
 use crate::Config;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -87,11 +85,13 @@ fn default_true() -> bool {
 impl Default for LoopPolicy {
     fn default() -> Self {
         let mut stop_tokens = HashMap::new();
-        stop_tokens.insert("qwen4".into(), "</tool_call>".into());
-        stop_tokens.insert("qwen3_8".into(), "</tool_call>".into());
-        stop_tokens.insert("gemma4".into(), "<tool_call|>".into());
-        stop_tokens.insert("muse_glimmer".into(), "</atem:function_calls>".into());
-        stop_tokens.insert("nemochonk".into(), "</s>".into());
+        for spec in DIALECT_SPECS {
+            if let Some(stop) = spec.stop_token {
+                for key in spec.policy_keys {
+                    stop_tokens.insert((*key).into(), stop.into());
+                }
+            }
+        }
         Self {
             native_bank_budget_tokens: DEFAULT_NATIVE_BUDGET_TOKENS,
             max_hops: DEFAULT_MAX_HOPS,
@@ -185,28 +185,7 @@ impl<'a> Default for ToolsFetchRequest<'a> {
     }
 }
 
-/// Fetch the authorized Native CLI Tool Bank from the enrolled Aimee server.
-pub fn fetch_native_tools(
-    http: &Client,
-    connection: &Config,
-    req: &ToolsFetchRequest<'_>,
-) -> Result<NativeToolsBank> {
-    if connection.thinclient_home.is_some() {
-        let current = crate::thin_client::open(connection)?;
-        return fetch_native_tools_with_token(&current.http, &connection.endpoint, &current.token, req);
-    }
-    let token = fs::read_to_string(&connection.token_file)?;
-    fetch_native_tools_with_token(http, &connection.endpoint, &token, req)
-}
-
-pub fn fetch_native_tools_with_token(
-    http: &Client,
-    endpoint: &str,
-    token: &str,
-    req: &ToolsFetchRequest<'_>,
-) -> Result<NativeToolsBank> {
-    crate::validate_endpoint(endpoint)?;
-    ensure!(!token.trim().is_empty(), "missing enrolled Aimee credential");
+fn build_tools_fetch_payload(req: &ToolsFetchRequest<'_>) -> Value {
     let mut payload = json!({
         "native_budget_tokens": req.native_budget_tokens,
         "include_passthrough": req.include_passthrough,
@@ -216,16 +195,44 @@ pub fn fetch_native_tools_with_token(
     if let Some(p) = req.profile {
         payload["profile"] = Value::String(p.to_string());
     }
-    let response = http
-        .post(format!("{}/v1/native/tools", endpoint.trim_end_matches('/')))
-        .bearer_auth(token.trim())
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&payload)?)
-        .send()?
-        .error_for_status()?;
-    let mut bytes = Vec::new();
-    response.take((1 << 20) + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1 << 20, "native tools response exceeds limit");
+    payload
+}
+
+/// Fetch the authorized Native CLI Tool Bank from the enrolled Aimee server.
+pub fn fetch_native_tools(
+    http: &Client,
+    connection: &Config,
+    req: &ToolsFetchRequest<'_>,
+) -> Result<NativeToolsBank> {
+    let payload = build_tools_fetch_payload(req);
+    let bytes = crate::thin_client::post_json(
+        http,
+        connection,
+        "/v1/native/tools",
+        &payload,
+        None,
+        true,
+    )?;
+    let bank: NativeToolsBank = serde_json::from_slice(&bytes)?;
+    bank.validate()?;
+    Ok(bank)
+}
+
+pub fn fetch_native_tools_with_token(
+    http: &Client,
+    endpoint: &str,
+    token: &str,
+    req: &ToolsFetchRequest<'_>,
+) -> Result<NativeToolsBank> {
+    let payload = build_tools_fetch_payload(req);
+    let bytes = crate::thin_client::post_json_with_token(
+        http,
+        endpoint,
+        token,
+        "/v1/native/tools",
+        &payload,
+        true,
+    )?;
     let bank: NativeToolsBank = serde_json::from_slice(&bytes)?;
     bank.validate()?;
     Ok(bank)
@@ -300,61 +307,394 @@ pub enum ModelToolDialect {
     GenericJson,
 }
 
-pub fn detect_dialect(model: &str) -> ModelToolDialect {
-    let m = model.to_ascii_lowercase();
-    if m.contains("gemma4") || m.contains("gemma-4") || m.contains("gemma") {
-        ModelToolDialect::Gemma4
-    } else if m.contains("muse") || m.contains("glimmer") || m.contains("atem") {
-        ModelToolDialect::MuseAtem
-    } else if m.contains("nemochonk") || m.contains("mistral") || m.contains("tekken") {
-        ModelToolDialect::MistralTekken
-    } else if m.contains("qwen") {
-        ModelToolDialect::QwenXml
-    } else {
-        ModelToolDialect::GenericJson
+/// Wire format describing how a model family renders and emits `aimee_cli` calls.
+#[derive(Clone, Copy, Debug)]
+pub enum CallWireFormat {
+    /// Tagged XML/ATEM-style invocation with named `command` and `args` parameters.
+    TaggedParams {
+        id_prefix: &'static str,
+        header_title: &'static str,
+        syntax_hint: &'static str,
+        schema_preamble: Option<&'static str>,
+        outer_open: &'static str,
+        outer_close: &'static str,
+        invoke_open: &'static str,
+        invoke_close: &'static str,
+        param_prefix: &'static str,
+        param_suffix: &'static str,
+        param_close: &'static str,
+        allow_hermes_json: bool,
+    },
+    /// Prefixed JSON-object invocation (with optional unquoted `command:`/`args:` keys).
+    PrefixedJson {
+        id_prefix: &'static str,
+        header_title: &'static str,
+        syntax_hint: &'static str,
+        prefix: &'static str,
+        suffix: &'static str,
+        unquoted_keys: bool,
+        inline_example_backticks: bool,
+    },
+}
+
+/// Declarative per-dialect specification driving detection, stop tokens,
+/// Slot 1 rendering, raw call parsing, think stripping, grammar triggers, and
+/// tool-response wrapping from one table.
+#[derive(Clone, Copy, Debug)]
+pub struct DialectSpec {
+    pub kind: ModelToolDialect,
+    pub policy_keys: &'static [&'static str],
+    pub match_tokens: &'static [&'static str],
+    pub stop_token: Option<&'static str>,
+    pub grammar_trigger: &'static str,
+    pub response_wrap: (&'static str, &'static str),
+    pub think_tags: &'static [(&'static str, &'static str)],
+    pub wire: CallWireFormat,
+}
+
+const QWEN_TOOL_SCHEMA_PREAMBLE: &str = concat!(
+    "Use the single native function `aimee_cli` to invoke Aimee commands:\n",
+    "<tools>\n",
+    r#"{"type":"function","function":{"name":"aimee_cli","description":"Run an authorized Aimee CLI command from the catalog below.","parameters":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"]}}}"#,
+    "\n</tools>\n",
+);
+
+const DEFAULT_RESPONSE_WRAP: (&str, &str) = ("<tool_response>\n", "\n</tool_response>");
+
+/// Ordered dialect specifications (checked in order when falling back from exact
+/// catalog lookup to model-name substring matching).
+pub const DIALECT_SPECS: &[DialectSpec] = &[
+    DialectSpec {
+        kind: ModelToolDialect::Gemma4,
+        policy_keys: &["gemma4"],
+        match_tokens: &["gemma4", "gemma-4", "gemma"],
+        stop_token: Some("<tool_call|>"),
+        grammar_trigger: "<|tool_call>",
+        response_wrap: ("<|tool_response>", "<tool_response|>"),
+        think_tags: &[("<|channel>thought", "<channel|>")],
+        wire: CallWireFormat::PrefixedJson {
+            id_prefix: "call_gemma",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli`:\n",
+            prefix: "<|tool_call>call:aimee_cli",
+            suffix: "<tool_call|>",
+            unquoted_keys: true,
+            inline_example_backticks: false,
+        },
+    },
+    DialectSpec {
+        kind: ModelToolDialect::MuseAtem,
+        policy_keys: &["muse_glimmer"],
+        match_tokens: &["muse", "glimmer", "atem"],
+        stop_token: Some("</atem:function_calls>"),
+        grammar_trigger: "<atem:function_calls>",
+        response_wrap: DEFAULT_RESPONSE_WRAP,
+        think_tags: &[
+            ("<|start|>assistant to=self<|message|>", "<|eom|>"),
+            ("to=self<|message|>", "<|eom|>"),
+        ],
+        wire: CallWireFormat::TaggedParams {
+            id_prefix: "call_atem",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli` using ATEM:\n",
+            schema_preamble: None,
+            outer_open: "<atem:function_calls>",
+            outer_close: "</atem:function_calls>",
+            invoke_open: "<atem:invoke name=\"aimee_cli\">",
+            invoke_close: "</atem:invoke>",
+            param_prefix: "<atem:parameter name=\"",
+            param_suffix: "\">",
+            param_close: "</atem:parameter>",
+            allow_hermes_json: false,
+        },
+    },
+    DialectSpec {
+        kind: ModelToolDialect::MistralTekken,
+        policy_keys: &["nemochonk"],
+        match_tokens: &["nemochonk", "mistral", "tekken"],
+        stop_token: Some("</s>"),
+        grammar_trigger: "[TOOL_CALLS]",
+        response_wrap: DEFAULT_RESPONSE_WRAP,
+        think_tags: &[("[THINK]", "[/THINK]")],
+        wire: CallWireFormat::PrefixedJson {
+            id_prefix: "call_tekken",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli`:\n",
+            prefix: "[TOOL_CALLS]aimee_cli[ARGS]",
+            suffix: "",
+            unquoted_keys: false,
+            inline_example_backticks: false,
+        },
+    },
+    DialectSpec {
+        kind: ModelToolDialect::QwenXml,
+        policy_keys: &["qwen4", "qwen3_8"],
+        match_tokens: &["qwen"],
+        stop_token: Some("</tool_call>"),
+        grammar_trigger: "<tool_call>",
+        response_wrap: DEFAULT_RESPONSE_WRAP,
+        think_tags: &[("<think>", "</think>")],
+        wire: CallWireFormat::TaggedParams {
+            id_prefix: "call_qwen",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Emit calls as:\n",
+            schema_preamble: Some(QWEN_TOOL_SCHEMA_PREAMBLE),
+            outer_open: "<tool_call>",
+            outer_close: "</tool_call>",
+            invoke_open: "<function=aimee_cli>",
+            invoke_close: "</function>",
+            param_prefix: "<parameter=",
+            param_suffix: ">",
+            param_close: "</parameter>",
+            allow_hermes_json: true,
+        },
+    },
+    DialectSpec {
+        kind: ModelToolDialect::GenericJson,
+        policy_keys: &[],
+        match_tokens: &[],
+        stop_token: None,
+        grammar_trigger: "<tool_call>",
+        response_wrap: DEFAULT_RESPONSE_WRAP,
+        think_tags: &[],
+        wire: CallWireFormat::PrefixedJson {
+            id_prefix: "call_json",
+            header_title: "# Aimee Native CLI Tool (`aimee_cli`)\n",
+            syntax_hint: "Call `aimee_cli` with ",
+            prefix: "",
+            suffix: "",
+            unquoted_keys: false,
+            inline_example_backticks: true,
+        },
+    },
+];
+
+impl ModelToolDialect {
+    pub fn spec(self) -> &'static DialectSpec {
+        DIALECT_SPECS
+            .iter()
+            .find(|s| s.kind == self)
+            .expect("all ModelToolDialect variants exist in DIALECT_SPECS")
     }
+
+    pub fn wrap_tool_response(self, obs_json: &str) -> String {
+        let (open, close) = self.spec().response_wrap;
+        format!("{open}{obs_json}{close}")
+    }
+}
+
+impl DialectSpec {
+    fn render_call(&self, command: &str, args_json: &str, multiline: bool) -> String {
+        match self.wire {
+            CallWireFormat::TaggedParams {
+                outer_open,
+                outer_close,
+                invoke_open,
+                invoke_close,
+                param_prefix,
+                param_suffix,
+                param_close,
+                ..
+            } => {
+                let sep = if multiline { "\n" } else { "" };
+                format!(
+                    "{outer_open}{sep}{invoke_open}{sep}{param_prefix}command{param_suffix}{command}{param_close}{sep}{param_prefix}args{param_suffix}{args_json}{param_close}{sep}{invoke_close}{sep}{outer_close}"
+                )
+            }
+            CallWireFormat::PrefixedJson {
+                prefix,
+                suffix,
+                unquoted_keys,
+                ..
+            } => {
+                if unquoted_keys {
+                    format!("{prefix}{{command:\"{command}\",args:{args_json}}}{suffix}")
+                } else {
+                    format!("{prefix}{{\"command\":\"{command}\",\"args\":{args_json}}}{suffix}")
+                }
+            }
+        }
+    }
+
+    fn render_header(&self) -> String {
+        let mut out = String::new();
+        match self.wire {
+            CallWireFormat::TaggedParams {
+                header_title,
+                syntax_hint,
+                schema_preamble,
+                ..
+            } => {
+                out.push_str(header_title);
+                if let Some(preamble) = schema_preamble {
+                    out.push_str(preamble);
+                }
+                out.push_str(syntax_hint);
+                out.push_str(&self.render_call("CMD", "[\"ARG\"]", true));
+                out.push('\n');
+            }
+            CallWireFormat::PrefixedJson {
+                header_title,
+                syntax_hint,
+                inline_example_backticks,
+                ..
+            } => {
+                out.push_str(header_title);
+                out.push_str(syntax_hint);
+                let sample = self.render_call("CMD", "[\"ARG\"]", false);
+                if inline_example_backticks {
+                    out.push_str(&format!("`{sample}`.\n"));
+                } else {
+                    out.push_str(&sample);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_calls(&self, content: &str, seq: &mut usize, calls: &mut Vec<ParsedCliCall>) {
+        match self.wire {
+            CallWireFormat::TaggedParams {
+                id_prefix,
+                outer_open,
+                outer_close,
+                invoke_open,
+                invoke_close,
+                param_prefix,
+                param_suffix,
+                param_close,
+                allow_hermes_json,
+                ..
+            } => {
+                // Parse tagged invocations (`<function=aimee_cli>...</function>` or
+                // `<atem:invoke name="aimee_cli">...</atem:invoke>`), tolerating a
+                // stop-token-stripped outer closing tag.
+                let mut rest = content;
+                while let Some(start) = rest.find(invoke_open) {
+                    let after = &rest[start + invoke_open.len()..];
+                    let Some(end) = after.find(invoke_close) else {
+                        break;
+                    };
+                    let block = &after[..end];
+                    rest = &after[end + invoke_close.len()..];
+                    if let Some(command) =
+                        extract_tagged_param(block, param_prefix, param_suffix, param_close, "command")
+                    {
+                        let args_raw = extract_tagged_param(
+                            block,
+                            param_prefix,
+                            param_suffix,
+                            param_close,
+                            "args",
+                        );
+                        let args = args_raw
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .map(|v| parse_args_field(Some(&v)))
+                            .or_else(|| args_raw.map(|s| vec![s]))
+                            .unwrap_or_default();
+                        calls.push(ParsedCliCall {
+                            id: format!("{id_prefix}_{}", *seq),
+                            command: command.trim().to_string(),
+                            args,
+                        });
+                        *seq += 1;
+                    }
+                }
+
+                // Also accept Hermes-style JSON blocks inside `outer_open` when enabled.
+                if allow_hermes_json {
+                    let mut hrest = content;
+                    while let Some(start) = hrest.find(outer_open) {
+                        let after = &hrest[start + outer_open.len()..];
+                        let (block, next_rest) = if let Some(end) = after.find(outer_close) {
+                            (after[..end].trim(), &after[end + outer_close.len()..])
+                        } else if after.trim().starts_with('{') && after.trim().ends_with('}') {
+                            (after.trim(), "")
+                        } else {
+                            break;
+                        };
+                        hrest = next_rest;
+                        if block.contains(invoke_open) {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(block)
+                            && v.get("name").and_then(|x| x.as_str()) == Some("aimee_cli")
+                            && let Some(arguments) = v.get("arguments")
+                            && let Some(command) = arguments.get("command").and_then(|x| x.as_str())
+                        {
+                            calls.push(ParsedCliCall {
+                                id: format!("call_hermes_{}", *seq),
+                                command: command.trim().to_string(),
+                                args: parse_args_field(arguments.get("args")),
+                            });
+                            *seq += 1;
+                        }
+                    }
+                }
+            }
+            CallWireFormat::PrefixedJson {
+                id_prefix,
+                prefix,
+                unquoted_keys,
+                ..
+            } => {
+                if prefix.is_empty() {
+                    return;
+                }
+                let mut rest = content;
+                while let Some(start) = rest.find(prefix) {
+                    let after = rest[start + prefix.len()..].trim_start();
+                    let Some((json_slice, consumed)) = extract_balanced_json_object(after) else {
+                        break;
+                    };
+                    rest = &after[consumed..];
+                    let parsed = serde_json::from_str::<Value>(json_slice).or_else(|_| {
+                        if unquoted_keys {
+                            let quoted = json_slice
+                                .replace("command:", "\"command\":")
+                                .replace("args:", "\"args\":");
+                            serde_json::from_str::<Value>(&quoted)
+                        } else {
+                            serde_json::from_str::<Value>(json_slice)
+                        }
+                    });
+                    if let Ok(v) = parsed
+                        && let Some(command) = v.get("command").and_then(|x| x.as_str())
+                    {
+                        calls.push(ParsedCliCall {
+                            id: format!("{id_prefix}_{}", *seq),
+                            command: command.trim().to_string(),
+                            args: parse_args_field(v.get("args")),
+                        });
+                        *seq += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn detect_dialect(model: &str) -> ModelToolDialect {
+    if let Some(entry) = crate::engine::lookup_model_catalog(model) {
+        return entry.dialect;
+    }
+    let m = model.to_ascii_lowercase();
+    for spec in DIALECT_SPECS {
+        if spec.match_tokens.iter().any(|tok| m.contains(tok)) {
+            return spec.kind;
+        }
+    }
+    ModelToolDialect::GenericJson
 }
 
 /// Render Slot 1 (Native CLI Tool Bank) in the optimal native tool-calling
 /// dialect for the selected model family (`qwen4`/`qwen3-8`, `gemma4`,
 /// `muse-glimmer-1.5` ATEM, `nemochonk`/Mistral Tekken v15, or generic).
 pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String {
-    let dialect = detect_dialect(model);
-    let mut out = String::new();
-
-    match dialect {
-        ModelToolDialect::QwenXml => {
-            out.push_str("# Aimee Native CLI Tool\n");
-            out.push_str("Use the single native function `aimee_cli` to invoke Aimee commands:\n");
-            out.push_str("<tools>\n");
-            out.push_str(
-                r#"{"type":"function","function":{"name":"aimee_cli","description":"Run an authorized Aimee CLI command from the catalog below.","parameters":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"]}}}"#,
-            );
-            out.push_str("\n</tools>\n");
-            out.push_str("Emit calls as:\n<tool_call>\n<function=aimee_cli>\n<parameter=command>CMD</parameter>\n<parameter=args>[\"ARG\"]</parameter>\n</function>\n</tool_call>\n");
-        }
-        ModelToolDialect::Gemma4 => {
-            out.push_str("# Aimee Native CLI Tool\n");
-            out.push_str("Invoke Aimee commands via `aimee_cli`:\n");
-            out.push_str(
-                "<|tool_call>call:aimee_cli{command:\"CMD\",args:[\"ARG\"]}<tool_call|>\n",
-            );
-        }
-        ModelToolDialect::MuseAtem => {
-            out.push_str("# Aimee Native CLI Tool\n");
-            out.push_str("Invoke Aimee commands via `aimee_cli` using ATEM:\n");
-            out.push_str("<atem:function_calls>\n<atem:invoke name=\"aimee_cli\">\n<atem:parameter name=\"command\">CMD</atem:parameter>\n<atem:parameter name=\"args\">[\"ARG\"]</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n");
-        }
-        ModelToolDialect::MistralTekken => {
-            out.push_str("# Aimee Native CLI Tool\n");
-            out.push_str("Invoke Aimee commands via `aimee_cli`:\n");
-            out.push_str("[TOOL_CALLS]aimee_cli[ARGS]{\"command\":\"CMD\",\"args\":[\"ARG\"]}\n");
-        }
-        ModelToolDialect::GenericJson => {
-            out.push_str("# Aimee Native CLI Tool (`aimee_cli`)\n");
-            out.push_str("Call `aimee_cli` with `{\"command\":\"CMD\",\"args\":[\"ARG\"]}`.\n");
-        }
-    }
+    let spec = detect_dialect(model).spec();
+    let mut out = spec.render_header();
 
     out.push_str("\nCommands ([R]=in-runtime read, [W]=in-runtime memory write, [P]=client passthrough):\n");
     for c in &bank.commands {
@@ -377,28 +717,8 @@ pub fn render_tool_bank_for_model(model: &str, bank: &NativeToolsBank) -> String
         for ex in &bank.exemplars {
             let short_cmd = ex.cmd.strip_prefix("aimee ").unwrap_or(&ex.cmd);
             let args_json = serde_json::to_string(&ex.args).unwrap_or_else(|_| "[]".into());
-            match dialect {
-                ModelToolDialect::QwenXml => out.push_str(&format!(
-                    "- {}: <tool_call><function=aimee_cli><parameter=command>{short_cmd}</parameter><parameter=args>{args_json}</parameter></function></tool_call>\n",
-                    ex.intent
-                )),
-                ModelToolDialect::Gemma4 => out.push_str(&format!(
-                    "- {}: <|tool_call>call:aimee_cli{{command:\"{short_cmd}\",args:{args_json}}}<tool_call|>\n",
-                    ex.intent
-                )),
-                ModelToolDialect::MuseAtem => out.push_str(&format!(
-                    "- {}: <atem:function_calls><atem:invoke name=\"aimee_cli\"><atem:parameter name=\"command\">{short_cmd}</atem:parameter><atem:parameter name=\"args\">{args_json}</atem:parameter></atem:invoke></atem:function_calls>\n",
-                    ex.intent
-                )),
-                ModelToolDialect::MistralTekken => out.push_str(&format!(
-                    "- {}: [TOOL_CALLS]aimee_cli[ARGS]{{\"command\":\"{short_cmd}\",\"args\":{args_json}}}\n",
-                    ex.intent
-                )),
-                ModelToolDialect::GenericJson => out.push_str(&format!(
-                    "- {}: {{\"command\":\"{short_cmd}\",\"args\":{args_json}}}\n",
-                    ex.intent
-                )),
-            }
+            let rendered_call = spec.render_call(short_cmd, &args_json, false);
+            out.push_str(&format!("- {}: {rendered_call}\n", ex.intent));
         }
     }
     out
@@ -489,150 +809,24 @@ pub fn extract_cli_calls_from_completion(resp: &Value) -> Vec<ParsedCliCall> {
 
 pub fn parse_raw_native_cli_calls(content: &str) -> Vec<ParsedCliCall> {
     let mut calls = Vec::new();
-
-    // 1. Qwen4 / Qwen3.8 `<tool_call>...</tool_call>` blocks (XML or Hermes JSON).
-    // OpenAI-compatible stop sequences strip the closing `</tool_call>` token, so
-    // also accept a complete `</function>` block or complete trailing Hermes JSON.
-    let mut rest = content;
     let mut seq = 0usize;
-    while let Some(start) = rest.find("<tool_call>") {
-        let after = &rest[start + "<tool_call>".len()..];
-        let (block, next_rest) = if let Some(end) = after.find("</tool_call>") {
-            (after[..end].trim(), &after[end + "</tool_call>".len()..])
-        } else if let Some(fn_end) = after.find("</function>") {
-            let cut = fn_end + "</function>".len();
-            (after[..cut].trim(), &after[cut..])
-        } else if after.trim().starts_with('{') && after.trim().ends_with('}') {
-            (after.trim(), "")
-        } else {
-            break;
-        };
-        rest = next_rest;
-
-        if block.contains("<function=aimee_cli>") {
-            let cmd = extract_xml_param(block, "command");
-            let args_raw = extract_xml_param(block, "args");
-            if let Some(command) = cmd {
-                let args = args_raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .map(|v| parse_args_field(Some(&v)))
-                    .or_else(|| args_raw.map(|s| vec![s]))
-                    .unwrap_or_default();
-                calls.push(ParsedCliCall {
-                    id: format!("call_qwen_{seq}"),
-                    command: command.trim().to_string(),
-                    args,
-                });
-                seq += 1;
-            }
-        } else if let Ok(v) = serde_json::from_str::<Value>(block)
-            && v.get("name").and_then(|x| x.as_str()) == Some("aimee_cli")
-                && let Some(arguments) = v.get("arguments")
-                    && let Some(command) = arguments.get("command").and_then(|x| x.as_str()) {
-                        calls.push(ParsedCliCall {
-                            id: format!("call_hermes_{seq}"),
-                            command: command.trim().to_string(),
-                            args: parse_args_field(arguments.get("args")),
-                        });
-                        seq += 1;
-                    }
+    for spec in DIALECT_SPECS {
+        spec.parse_calls(content, &mut seq, &mut calls);
     }
-
-    // 2. Gemma4 `<|tool_call>call:aimee_cli{command:"...",args:[...]}<tool_call|>` blocks
-    // (also tolerating a stop-token-stripped trailing `<tool_call|>`).
-    let mut grest = content;
-    while let Some(start) = grest.find("<|tool_call>call:aimee_cli{") {
-        let after = &grest[start + "<|tool_call>call:aimee_cli{".len()..];
-        let (inner, next_grest) = if let Some(end) = after.find("}<tool_call|>") {
-            (after[..end].trim(), &after[end + "}<tool_call|>".len()..])
-        } else if let Some(end) = after.find('}') {
-            (after[..end].trim(), &after[end + 1..])
-        } else {
-            break;
-        };
-        grest = next_grest;
-
-        let jsonish = format!(
-            "{{{}}}",
-            inner
-                .replace("command:", "\"command\":")
-                .replace("args:", "\"args\":")
-        );
-        if let Ok(v) = serde_json::from_str::<Value>(&jsonish)
-            && let Some(command) = v.get("command").and_then(|x| x.as_str()) {
-                calls.push(ParsedCliCall {
-                    id: format!("call_gemma_{seq}"),
-                    command: command.trim().to_string(),
-                    args: parse_args_field(v.get("args")),
-                });
-                seq += 1;
-            }
-    }
-
-    // 3. Muse Glimmer 1.5 ATEM `<atem:function_calls><atem:invoke name="aimee_cli">...`
-    // (also tolerating a stop-token-stripped trailing `</atem:function_calls>`).
-    let mut arest = content;
-    while let Some(start) = arest.find("<atem:invoke name=\"aimee_cli\">") {
-        let after = &arest[start + "<atem:invoke name=\"aimee_cli\">".len()..];
-        let Some(end) = after.find("</atem:invoke>") else {
-            break;
-        };
-        let block = &after[..end];
-        arest = &after[end + "</atem:invoke>".len()..];
-        if let Some(command) = extract_atem_param(block, "command") {
-            let args_raw = extract_atem_param(block, "args");
-            let args = args_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .map(|v| parse_args_field(Some(&v)))
-                .or_else(|| args_raw.map(|s| vec![s]))
-                .unwrap_or_default();
-            calls.push(ParsedCliCall {
-                id: format!("call_atem_{seq}"),
-                command: command.trim().to_string(),
-                args,
-            });
-            seq += 1;
-        }
-    }
-
-    // 4. NemoChonk / Mistral Tekken v15 `[TOOL_CALLS]aimee_cli[ARGS]{...}` blocks.
-    let mut mrest = content;
-    while let Some(start) = mrest.find("[TOOL_CALLS]aimee_cli[ARGS]") {
-        let after = mrest[start + "[TOOL_CALLS]aimee_cli[ARGS]".len()..].trim_start();
-        let Some((json_slice, consumed)) = extract_balanced_json_object(after) else {
-            break;
-        };
-        mrest = &after[consumed..];
-        if let Ok(v) = serde_json::from_str::<Value>(json_slice)
-            && let Some(command) = v.get("command").and_then(|x| x.as_str())
-        {
-            calls.push(ParsedCliCall {
-                id: format!("call_tekken_{seq}"),
-                command: command.trim().to_string(),
-                args: parse_args_field(v.get("args")),
-            });
-            seq += 1;
-        }
-    }
-
     calls
 }
 
-fn extract_xml_param(block: &str, key: &str) -> Option<String> {
-    let open = format!("<parameter={key}>");
+fn extract_tagged_param(
+    block: &str,
+    prefix: &str,
+    suffix: &str,
+    close: &str,
+    key: &str,
+) -> Option<String> {
+    let open = format!("{prefix}{key}{suffix}");
     let start = block.find(&open)?;
     let after = &block[start + open.len()..];
-    let end = after.find("</parameter>")?;
-    Some(after[..end].trim().to_string())
-}
-
-fn extract_atem_param(block: &str, key: &str) -> Option<String> {
-    let open = format!("<atem:parameter name=\"{key}\">");
-    let start = block.find(&open)?;
-    let after = &block[start + open.len()..];
-    let end = after.find("</atem:parameter>")?;
+    let end = after.find(close)?;
     Some(after[..end].trim().to_string())
 }
 
@@ -670,18 +864,11 @@ fn extract_balanced_json_object(s: &str) -> Option<(&str, usize)> {
     None
 }
 
-/// Strip completed-hop `<think>...</think>`, Gemma4 `<|channel>thought...<channel|>`,
-/// NemoChonk `[THINK]...[/THINK]`, and Muse Glimmer ATEM `to=self<|message|>...<|eom|>`
-/// blocks before appending `<tool_response>` in a multi-hop hybrid loop.
+/// Strip completed-hop thinking blocks across all registered dialects before
+/// appending `<tool_response>` in a multi-hop hybrid loop.
 pub fn strip_completed_think(text: &str) -> String {
     let mut s = text.to_string();
-    for (open, close) in [
-        ("<think>", "</think>"),
-        ("<|channel>thought", "<channel|>"),
-        ("[THINK]", "[/THINK]"),
-        ("<|start|>assistant to=self<|message|>", "<|eom|>"),
-        ("to=self<|message|>", "<|eom|>"),
-    ] {
+    for (open, close) in DIALECT_SPECS.iter().flat_map(|spec| spec.think_tags.iter().copied()) {
         while let Some(start) = s.find(open) {
             if let Some(rel_end) = s[start + open.len()..].find(close) {
                 let end = start + open.len() + rel_end + close.len();
@@ -883,7 +1070,7 @@ pub fn inject_aimee_cli_tool(body: &mut Value, bank: &NativeToolsBank) {
 }
 
 /// Attach triggered EBNF grammar metadata for Radiance / vLLM samplers
-/// (activated lazily only after the model emits `<tool_call>` / `<|tool_call>`).
+/// (activated lazily only after the model emits its dialect's tool-call trigger).
 pub fn attach_triggered_grammar(model: &str, bank: &NativeToolsBank, body: &mut Value) {
     let Some(ref ebnf) = bank.grammar_ebnf else {
         return;
@@ -894,12 +1081,7 @@ pub fn attach_triggered_grammar(model: &str, bank: &NativeToolsBank, body: &mut 
     if obj.contains_key("response_format") || obj.contains_key("guided_grammar") {
         return;
     }
-    let trigger = match detect_dialect(model) {
-        ModelToolDialect::Gemma4 => "<|tool_call>",
-        ModelToolDialect::MuseAtem => "<atem:function_calls>",
-        ModelToolDialect::MistralTekken => "[TOOL_CALLS]",
-        _ => "<tool_call>",
-    };
+    let trigger = detect_dialect(model).spec().grammar_trigger;
     obj.insert(
         "aimee_native_grammar".into(),
         json!({
@@ -1203,27 +1385,14 @@ pub fn execute_memory_store(
     cwd: Option<&str>,
 ) -> Result<Value> {
     let payload = build_memory_store_payload(args, project, workspace, cwd)?;
-    let (client, token) = if connection.thinclient_home.is_some() {
-        let current = crate::thin_client::open(connection)?;
-        (current.http, current.token)
-    } else {
-        let tok = fs::read_to_string(&connection.token_file)?;
-        (http.clone(), tok)
-    };
-
-    let url = format!(
-        "{}/v1/memory/store",
-        connection.endpoint.trim_end_matches('/')
-    );
-    let resp = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&payload)?)
-        .send()
-        .with_context(|| format!("failed to invoke {url}"))?;
-    let mut bytes = Vec::new();
-    resp.take((1 << 20) + 1).read_to_end(&mut bytes)?;
+    let bytes = crate::thin_client::post_json(
+        http,
+        connection,
+        "/v1/memory/store",
+        &payload,
+        None,
+        false,
+    )?;
     let parsed: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"error": String::from_utf8_lossy(&bytes).to_string()}));
     Ok(parsed)
@@ -1266,28 +1435,8 @@ pub fn execute_runtime_read(
         payload["cwd"] = Value::String(c.to_string());
     }
 
-    let (client, token) = if connection.thinclient_home.is_some() {
-        let current = crate::thin_client::open(connection)?;
-        (current.http, current.token)
-    } else {
-        let tok = fs::read_to_string(&connection.token_file)?;
-        (http.clone(), tok)
-    };
-
-    let url = format!(
-        "{}/v1/commands/{}",
-        connection.endpoint.trim_end_matches('/'),
-        cmd_spec.method
-    );
-    let resp = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&payload)?)
-        .send()
-        .with_context(|| format!("failed to invoke {url}"))?;
-    let mut bytes = Vec::new();
-    resp.take((1 << 20) + 1).read_to_end(&mut bytes)?;
+    let path = format!("/v1/commands/{}", cmd_spec.method);
+    let bytes = crate::thin_client::post_json(http, connection, &path, &payload, None, false)?;
     let parsed: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"error": String::from_utf8_lossy(&bytes).to_string()}));
     Ok(parsed)
@@ -1613,5 +1762,58 @@ mod tests {
             strip_completed_think("<|start|>assistant to=self<|message|>internal<|eom|>answer"),
             "answer"
         );
+    }
+
+    #[test]
+    fn dialect_specs_drive_catalog_stop_tokens_response_wrapping_and_hermes_json() {
+        let policy = LoopPolicy::default();
+        for spec in DIALECT_SPECS {
+            if let Some(stop) = spec.stop_token {
+                for key in spec.policy_keys {
+                    assert_eq!(policy.stop_tokens.get(*key).map(String::as_str), Some(stop));
+                }
+            }
+        }
+
+        // Every cataloged model resolves deterministically and round-trips through render -> parse.
+        let bank = sample_bank();
+        for entry in crate::engine::MODEL_CATALOG {
+            assert_eq!(detect_dialect(entry.id), entry.dialect);
+            assert_eq!(
+                crate::engine::model_pins_qsa(entry.id),
+                entry.pin_qsa,
+                "pin_qsa mismatch for {}",
+                entry.id
+            );
+            let rendered = render_tool_bank_for_model(entry.id, &bank);
+            let parsed = parse_raw_native_cli_calls(&rendered);
+            assert!(
+                parsed.iter().any(|c| c.command == "index span"),
+                "failed to round-trip rendered exemplar for {}",
+                entry.id
+            );
+        }
+
+        assert_eq!(
+            ModelToolDialect::Gemma4.wrap_tool_response("{\"ok\":true}"),
+            "<|tool_response>{\"ok\":true}<tool_response|>"
+        );
+        assert_eq!(
+            ModelToolDialect::QwenXml.wrap_tool_response("{\"ok\":true}"),
+            "<tool_response>\n{\"ok\":true}\n</tool_response>"
+        );
+
+        // Hermes JSON inside Qwen <tool_call> and already-quoted Gemma4 calls both parse.
+        let hermes = r#"<tool_call>{"name":"aimee_cli","arguments":{"command":"index find","args":["foo"]}}</tool_call>"#;
+        let hcalls = parse_raw_native_cli_calls(hermes);
+        assert_eq!(hcalls.len(), 1);
+        assert_eq!(hcalls[0].command, "index find");
+        assert_eq!(hcalls[0].args, vec!["foo"]);
+
+        let gemma_quoted = r#"<|tool_call>call:aimee_cli{"command":"index find","args":["bar"]}<tool_call|>"#;
+        let gcalls = parse_raw_native_cli_calls(gemma_quoted);
+        assert_eq!(gcalls.len(), 1);
+        assert_eq!(gcalls[0].command, "index find");
+        assert_eq!(gcalls[0].args, vec!["bar"]);
     }
 }
