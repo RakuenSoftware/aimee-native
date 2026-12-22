@@ -1,4 +1,17 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(single_adapter)");
+    let adapter_features: Vec<String> = std::env::vars()
+        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_ADAPTER_").map(str::to_string))
+        .collect();
+    if adapter_features.len() > 1 {
+        panic!(
+            "A release library contains at most one model adapter (got: {})",
+            adapter_features.join(", ")
+        );
+    }
+    if adapter_features.len() == 1 {
+        println!("cargo:rustc-cfg=single_adapter");
+    }
     if std::env::var_os("CARGO_FEATURE_NATIVE_CLIENT").is_some() || std::env::var_os("CARGO_FEATURE_VLLM_CLIENT").is_some() {
         println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs,ALL");
     }

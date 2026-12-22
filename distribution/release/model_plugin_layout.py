@@ -1,14 +1,11 @@
 """Generate thin plugin bindings around one shared vLLM bridge."""
+import json
 from pathlib import Path
 
-MODELS = {
-    'gemma4-e2b': 'aimee_gemma4_e2b',
-    'gemma4-e4b': 'aimee_gemma4_e4b',
-    'gemma4-12b': 'aimee_gemma4_12b',
-    'gemma4-26b': 'aimee_gemma4_26b',
-    'qwen3-8-27b': 'aimee_qwen3_8_27b',
-    'qwen4-35b-a3b': 'aimee_qwen4_35b_a3b',
-}
+MODELS_MANIFEST = Path(__file__).resolve().parents[1] / 'models.json'
+MODEL_CATALOG = tuple(json.loads(MODELS_MANIFEST.read_text())['models'])
+MODEL_SPECS = {entry['id']: entry for entry in MODEL_CATALOG if entry.get('vllm_adapter')}
+MODELS = {model_id: 'aimee_' + model_id.replace('-', '_') for model_id in MODEL_SPECS}
 
 COMMON_MODULES = (
     'preparation', 'runtime_ops', 'control', 'stream_completion', 'selection',

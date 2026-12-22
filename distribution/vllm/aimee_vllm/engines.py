@@ -13,15 +13,28 @@ import os
 from pathlib import Path
 import sys
 
-# Canonical model catalog shared across dev/unbound mode and release tooling:
+def _load_model_catalog() -> list[dict]:
+    here = Path(__file__).resolve()
+    for candidate in (here.with_name('models.json'), here.parents[2] / 'models.json'):
+        if candidate.is_file():
+            data = json.loads(candidate.read_text())
+            return list(data['models'])
+    raise FileNotFoundError('missing models.json catalog')
+
+
+def _adapter_entry(model_id: str) -> tuple[str, str]:
+    package = 'aimee_' + model_id.replace('-', '_')
+    return (package, package + '_adapter')
+
+
+MODEL_CATALOG: tuple[dict, ...] = tuple(_load_model_catalog())
+
+# Canonical vLLM model adapter catalog derived from distribution/models.json:
 # adapter_id -> (python_package, rust_abi_symbol)
-SUPPORTED_MODELS = {
-    'gemma4-e2b': ('aimee_gemma4_e2b', 'aimee_gemma4_e2b_adapter'),
-    'gemma4-e4b': ('aimee_gemma4_e4b', 'aimee_gemma4_e4b_adapter'),
-    'gemma4-12b': ('aimee_gemma4_12b', 'aimee_gemma4_12b_adapter'),
-    'gemma4-26b': ('aimee_gemma4_26b', 'aimee_gemma4_26b_adapter'),
-    'qwen3-8-27b': ('aimee_qwen3_8_27b', 'aimee_qwen3_8_27b_adapter'),
-    'qwen4-35b-a3b': ('aimee_qwen4_35b_a3b', 'aimee_qwen4_35b_a3b_adapter'),
+SUPPORTED_MODELS: dict[str, tuple[str, str]] = {
+    entry['id']: _adapter_entry(entry['id'])
+    for entry in MODEL_CATALOG
+    if entry.get('vllm_adapter')
 }
 
 
@@ -211,6 +224,12 @@ class BridgeEngineClient(EngineClient):
             raise ValueError(f'unsupported memory store: {store}')
         if type(limit_tokens) is not int or not 64 <= limit_tokens <= 8192:
             raise ValueError('limit_tokens must be an integer between 64 and 8192')
+        native_tools = section.get('native_tools', config.get('native_tools', False))
+        if type(native_tools) is not bool:
+            raise ValueError('native_tools must be a boolean')
+        native_budget = section.get('native_budget_tokens', config.get('native_budget_tokens'))
+        if native_budget is not None and (type(native_budget) is not int or native_budget < 512):
+            raise ValueError('native_budget_tokens must be an integer >= 512')
         args = [
             'aimee-native', self.subcommands[0],
             '--listen', str(listen),
@@ -219,6 +238,10 @@ class BridgeEngineClient(EngineClient):
             '--limit-tokens', str(limit_tokens),
             *self.extra_args(section),
         ]
+        if native_tools:
+            args += ['--native-tools']
+        if native_budget is not None:
+            args += ['--native-budget-tokens', str(native_budget)]
         if model:
             args += ['--model', str(model)]
         return args, {'AIMEE_VLLM_CONFIG': str(config_path), 'VLLM_PLUGINS': plugin_name}

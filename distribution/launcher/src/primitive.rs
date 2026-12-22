@@ -5,8 +5,6 @@ use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SourceVersion {
@@ -125,6 +123,36 @@ pub struct Primitive {
 }
 
 impl Primitive {
+    /// Returns `true` if Slot 0 (persona/role instructions) or Slot 1 (tool bank) is non-empty.
+    pub fn has_static_content(&self) -> bool {
+        self.instructions
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .tool_bank
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Returns `true` when no static slots and no dynamic memory records are present.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty() && !self.has_static_content()
+    }
+
+    /// Clone only the immutable static prefix slots (Slot 0 + Slot 1), dropping
+    /// dynamic Slot 2 records and prefetch context.
+    pub fn static_only(&self) -> Self {
+        Self {
+            schema: self.schema,
+            instructions: self.instructions.clone(),
+            tool_bank: self.tool_bank.clone(),
+            tool_bank_digest: self.tool_bank_digest.clone(),
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
+            records: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(self.schema == 1, "unsupported memory primitive");
         ensure!(self.records.len() <= 32, "memory working set exceeds limit");
@@ -254,18 +282,20 @@ pub fn fetch_request(
     connection: &Config,
     req: &FetchRequest<'_>,
 ) -> Result<Primitive> {
-    if connection.thinclient_home.is_some() || req.expected_recipient.is_some() {
-        let current = crate::thin_client::open(connection)?;
-        if let Some(expected) = req.expected_recipient {
-            ensure!(
-                current.recipient == expected,
-                "Aimee enrollment changed; restart the model connection"
-            );
-        }
-        return fetch_with_token_request(&current.http, &connection.endpoint, &current.token, req);
-    }
-    let token = fs::read_to_string(&connection.token_file)?;
-    fetch_with_token_request(http, &connection.endpoint, &token, req)
+    ensure!((64..=8192).contains(&req.limit_tokens), "invalid memory budget");
+    validate_store(req.store)?;
+    let payload = req.to_payload()?;
+    let bytes = crate::thin_client::post_json(
+        http,
+        connection,
+        "/v1/native/primitive",
+        &payload,
+        req.expected_recipient,
+        true,
+    )?;
+    let primitive: Primitive = serde_json::from_slice(&bytes).context("invalid memory primitive")?;
+    primitive.validate()?;
+    Ok(primitive)
 }
 
 /// Fetch a primitive using an explicit HTTP client, endpoint, and bearer token.
@@ -277,23 +307,15 @@ pub fn fetch_with_token_request(
 ) -> Result<Primitive> {
     ensure!((64..=8192).contains(&req.limit_tokens), "invalid memory budget");
     validate_store(req.store)?;
-    crate::validate_endpoint(endpoint)?;
-    ensure!(!token.trim().is_empty(), "missing enrolled Aimee credential");
     let payload = req.to_payload()?;
-    let response = http
-        .post(format!("{}/v1/native/primitive", endpoint.trim_end_matches('/')))
-        .bearer_auth(token.trim())
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&payload)?)
-        .send()?
-        .error_for_status()?;
-    ensure!(
-        response.content_length().is_none_or(|length| length <= 1 << 20),
-        "memory primitive exceeds limit"
-    );
-    let mut bytes = Vec::new();
-    response.take((1 << 20) + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1 << 20, "memory primitive exceeds limit");
+    let bytes = crate::thin_client::post_json_with_token(
+        http,
+        endpoint,
+        token,
+        "/v1/native/primitive",
+        &payload,
+        true,
+    )?;
     let primitive: Primitive = serde_json::from_slice(&bytes).context("invalid memory primitive")?;
     primitive.validate()?;
     Ok(primitive)
@@ -420,5 +442,35 @@ mod tests {
         let mut bad_owner = p.clone();
         bad_owner.records[1].version.owner_id = "not-a-uuid".into();
         assert!(bad_owner.validate().is_err());
+    }
+
+    #[test]
+    fn static_only_and_emptiness_helpers_cover_tool_bank_and_strip_dynamic_slots() {
+        let mut p = Primitive {
+            schema: 1,
+            instructions: None,
+            tool_bank: None,
+            tool_bank_digest: None,
+            prefetch_hints: vec![PrefetchHint {
+                kind: "symbol".into(),
+                value: "foo".into(),
+            }],
+            prefetch_context: Some("prefetched".into()),
+            records: Vec::new(),
+        };
+        assert!(p.is_empty());
+        assert!(!p.has_static_content());
+
+        p.tool_bank = Some("# Aimee Native CLI Tool".into());
+        p.tool_bank_digest = Some("sha256:abc".into());
+        assert!(!p.is_empty());
+        assert!(p.has_static_content());
+
+        let static_copy = p.static_only();
+        assert_eq!(static_copy.tool_bank, p.tool_bank);
+        assert_eq!(static_copy.tool_bank_digest, p.tool_bank_digest);
+        assert!(static_copy.records.is_empty());
+        assert!(static_copy.prefetch_hints.is_empty());
+        assert!(static_copy.prefetch_context.is_none());
     }
 }

@@ -107,12 +107,37 @@ class EngineRegistryTests(unittest.TestCase):
                         'radiance_url': 'http://127.0.0.1:8000',
                         'store': 'all',
                         'limit_tokens': 4096,
+                        'native_tools': True,
+                        'native_budget_tokens': 24576,
                     },
                 }))
                 args, _ = command(path)
                 self.assertEqual(args[:2], ['aimee-native', 'serve-radiance'])
                 self.assertEqual(args[args.index('--model') + 1], adapter)
                 self.assertEqual(args[args.index('--limit-tokens') + 1], '4096')
+                self.assertIn('--native-tools', args)
+                self.assertEqual(args[args.index('--native-budget-tokens') + 1], '24576')
+
+    def test_bridge_engines_forward_native_tools_and_reject_invalid_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'serving.json'
+            for engine_name in ('radiance', 'llamacpp', 'sglang', 'mlx', 'strata', 'basalt'):
+                path.write_text(json.dumps({
+                    'engine': engine_name,
+                    'adapter': 'qwen4-35b-a3b',
+                    engine_name: {'native_tools': True, 'native_budget_tokens': 20480},
+                }))
+                args, _ = command(path)
+                self.assertIn('--native-tools', args)
+                self.assertEqual(args[args.index('--native-budget-tokens') + 1], '20480')
+
+            path.write_text(json.dumps({
+                'engine': 'llamacpp',
+                'adapter': 'qwen4-35b-a3b',
+                'llamacpp': {'native_budget_tokens': 256},
+            }))
+            with self.assertRaises(ValueError):
+                command(path)
 
     def test_custom_engine_plugs_into_cli_without_modifying_plugins(self):
         dummy = _DummyEngine()

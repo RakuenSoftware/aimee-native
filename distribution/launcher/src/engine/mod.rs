@@ -8,6 +8,7 @@ pub mod http_bridge;
 pub mod llamacpp;
 pub mod prefix_cache;
 pub mod radiance;
+pub mod sse_stream;
 pub mod vllm;
 
 use crate::Config;
@@ -20,17 +21,31 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Canonical model adapters supported by Aimee Native across all inference engines.
-pub const SUPPORTED_MODELS: &[&str] = &[
-    "gemma4-e2b",
-    "gemma4-e4b",
-    "gemma4-12b",
-    "gemma4-26b",
-    "qwen3-8-27b",
-    "qwen4-35b-a3b",
-    "muse-glimmer-1.5-30b",
-    "nemochonk-nano-95b",
-];
+/// Per-model catalog metadata loaded at compile time from `distribution/models.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelCatalogEntry {
+    pub id: &'static str,
+    pub dialect: crate::native_tools::ModelToolDialect,
+    pub pin_qsa: bool,
+}
+
+include!(concat!(env!("OUT_DIR"), "/model_catalog.rs"));
+
+/// Look up canonical metadata for a model ID (case-insensitive).
+pub fn lookup_model_catalog(model: &str) -> Option<&'static ModelCatalogEntry> {
+    let trimmed = model.trim();
+    MODEL_CATALOG
+        .iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(trimmed))
+}
+
+/// Returns whether Radiance should pin QSA attention weights for `model`.
+pub fn model_pins_qsa(model: &str) -> bool {
+    if let Some(entry) = lookup_model_catalog(model) {
+        return entry.pin_qsa;
+    }
+    model.to_ascii_lowercase().contains("qwen4")
+}
 
 pub const MAX_TASK_HINT_BYTES: usize = 1024;
 pub const MIN_MEMORY_TOKENS: u32 = 64;
@@ -98,13 +113,12 @@ pub struct MemoryContext<'a> {
     pub cwd: Option<&'a str>,
 }
 
-/// Shared CLI arguments for launching the Radiance engine bridge.
+/// Common CLI flags shared by every OpenAI HTTP bridge engine
+/// (Radiance, `llama.cpp`, SGLang, MLX, Strata, and Basalt).
 #[derive(Clone, Debug, Args)]
-pub struct RadianceArgs {
+pub struct CommonBridgeArgs {
     #[arg(long, default_value = "127.0.0.1:8001")]
     pub listen: String,
-    #[arg(long, default_value = "http://127.0.0.1:8000")]
-    pub radiance_url: String,
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long, default_value_t = 6144)]
@@ -120,44 +134,59 @@ pub struct RadianceArgs {
     pub native_budget_tokens: u32,
 }
 
+impl CommonBridgeArgs {
+    pub fn policy(&self) -> Result<MemoryPolicy> {
+        MemoryPolicy::new(self.store.clone(), self.limit_tokens)?
+            .with_native_tools(self.native_tools, self.native_budget_tokens)
+    }
+
+    pub fn validate_bridge(&self, upstream_url: &str, display_name: &str) -> Result<MemoryPolicy> {
+        let policy = self.policy()?;
+        ensure!(
+            !self.listen.trim().is_empty(),
+            "{display_name} listen address must be non-empty"
+        );
+        ensure!(
+            !upstream_url.trim().is_empty(),
+            "{display_name} upstream URL must be non-empty"
+        );
+        Ok(policy)
+    }
+}
+
+/// Shared CLI arguments for launching the Radiance engine bridge.
+#[derive(Clone, Debug, Args)]
+pub struct RadianceArgs {
+    #[command(flatten)]
+    pub common: CommonBridgeArgs,
+    #[arg(long, default_value = "http://127.0.0.1:8000")]
+    pub radiance_url: String,
+}
+
 /// Shared CLI arguments for launching the llama.cpp (`llama-server`) engine bridge.
 #[derive(Clone, Debug, Args)]
 pub struct LlamaCppArgs {
-    #[arg(long, default_value = "127.0.0.1:8001")]
-    pub listen: String,
+    #[command(flatten)]
+    pub common: CommonBridgeArgs,
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     pub llamacpp_url: String,
-    #[arg(long)]
-    pub model: Option<String>,
     /// Dedicated llama-server slot index used to save/restore native banks.
     #[arg(long, default_value_t = 0)]
     pub slot_id: u32,
     /// Optional local directory matching `llama-server --slot-save-path` for LRU `.bin` cleanup.
     #[arg(long)]
     pub slot_save_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = 6144)]
-    pub limit_tokens: u32,
-    /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
-    #[arg(long, default_value = "all")]
-    pub store: String,
 }
 
 /// Shared CLI arguments for automatic prefix-caching OpenAI engines
 /// (SGLang, MLX, Strata, and Basalt).
 #[derive(Clone, Debug, Args)]
 pub struct PrefixCacheArgs {
-    #[arg(long, default_value = "127.0.0.1:8001")]
-    pub listen: String,
+    #[command(flatten)]
+    pub common: CommonBridgeArgs,
     /// Upstream server URL (defaults to engine-specific default, e.g. :30000 for SGLang, :8080 for MLX/Strata/Basalt).
     #[arg(long)]
     pub upstream_url: Option<String>,
-    #[arg(long)]
-    pub model: Option<String>,
-    #[arg(long, default_value_t = 6144)]
-    pub limit_tokens: u32,
-    /// Memory store scope requested from Aimee /v1/native/primitive: user, kb, or all.
-    #[arg(long, default_value = "all")]
-    pub store: String,
     /// Skip the 1-token cold prefix warm-up call and warm lazily on the first turn.
     #[arg(long, default_value_t = false)]
     pub no_warm_on_cold: bool,
@@ -407,21 +436,7 @@ pub fn format_memory_facts(primitive: &Primitive, max_items: usize) -> Vec<&str>
     facts
 }
 
-/// Deterministic bank ID and revision string from `(model, optional instructions, sorted record versions)`.
-pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, String) {
-    let mut keys: Vec<String> = primitive
-        .records
-        .iter()
-        .map(|r| {
-            format!(
-                "{}:{}:{}",
-                r.version.owner_id, r.version.record_id, r.version.record_revision
-            )
-        })
-        .collect();
-    keys.sort();
-    let rev_joined = keys.join(",");
-    let mut hasher = Sha256::new();
+fn hash_static_prefix(hasher: &mut Sha256, model: &str, primitive: &Primitive) {
     hasher.update(model.as_bytes());
     hasher.update(b"\n");
     if let Some(instr) = primitive
@@ -453,6 +468,24 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
         hasher.update(tb.as_bytes());
         hasher.update(b"\n");
     }
+}
+
+/// Deterministic bank ID and revision string from `(model, optional instructions, sorted record versions)`.
+pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, String) {
+    let mut keys: Vec<String> = primitive
+        .records
+        .iter()
+        .map(|r| {
+            format!(
+                "{}:{}:{}",
+                r.version.owner_id, r.version.record_id, r.version.record_revision
+            )
+        })
+        .collect();
+    keys.sort();
+    let rev_joined = keys.join(",");
+    let mut hasher = Sha256::new();
+    hash_static_prefix(&mut hasher, model, primitive);
     hasher.update(rev_joined.as_bytes());
     let digest = hex::encode(hasher.finalize());
     (
@@ -465,47 +498,58 @@ pub fn compute_bank_identity(model: &str, primitive: &Primitive) -> (String, Str
 /// Native CLI Tool Bank), enabling Radiance/vLLM to keep Slots 0+1 warm across
 /// turns while Slot 2 (Memory + Prefetch) updates dynamically.
 pub fn compute_static_bank_identity(model: &str, primitive: &Primitive) -> Option<(String, String)> {
-    let instr = primitive
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let tdig = primitive
+    let has_digest = primitive
         .tool_bank_digest
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let tb = primitive
-        .tool_bank
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if instr.is_none() && tdig.is_none() && tb.is_none() {
+        .is_some_and(|s| !s.trim().is_empty());
+    if !primitive.has_static_content() && !has_digest {
         return None;
     }
     let mut hasher = Sha256::new();
     hasher.update(b"static-v1\n");
-    hasher.update(model.as_bytes());
-    hasher.update(b"\n");
-    if let Some(i) = instr {
-        hasher.update(b"instructions:");
-        hasher.update(i.as_bytes());
-        hasher.update(b"\n");
-    }
-    if let Some(d) = tdig {
-        hasher.update(b"tools:");
-        hasher.update(d.as_bytes());
-        hasher.update(b"\n");
-    } else if let Some(t) = tb {
-        hasher.update(b"tools_text:");
-        hasher.update(t.as_bytes());
-        hasher.update(b"\n");
-    }
+    hash_static_prefix(&mut hasher, model, primitive);
     let digest = hex::encode(hasher.finalize());
     Some((
         format!("aimee-static-{}", &digest[..20]),
         format!("sha256:{}", &digest[..16]),
     ))
+}
+
+/// Canonical leading system-turn prefix shared by prefix-cache and slot-snapshot engines.
+pub fn render_bank_prefix(memory_text: &str) -> String {
+    format!("Authoritative memory:\n{memory_text}")
+}
+
+/// Prepend `bank_prefix` into the leading system message of an OpenAI chat
+/// request body (merging into an existing string system message when present)
+/// so prefix-caching and slot-based engines achieve 100% leading-prefix reuse.
+pub fn prepend_system_prefix(body: &mut Value, bank_prefix: &str) {
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        let merge_existing = msgs
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("system")
+            && msgs
+                .first()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .is_some();
+        if merge_existing {
+            if let Some(first) = msgs.first_mut()
+                && let Some(existing) = first.get("content").and_then(Value::as_str)
+            {
+                let merged = if existing.trim().is_empty() {
+                    bank_prefix.to_string()
+                } else {
+                    format!("{bank_prefix}\n\n{existing}")
+                };
+                first["content"] = Value::String(merged);
+            }
+        } else {
+            msgs.insert(0, serde_json::json!({"role": "system", "content": bank_prefix}));
+        }
+    }
 }
 
 /// Render only the static prefix bank (Slot 0 Persona -> Slot 1 Native CLI Tool Bank).
@@ -748,5 +792,39 @@ mod tests {
         assert!(MemoryPolicy::new("invalid", 1024).is_err());
         assert!(MemoryPolicy::new("all", 32).is_err());
         assert!(MemoryPolicy::new("all", 16384).is_err());
+    }
+
+    #[test]
+    fn all_proxy_engine_subcommands_accept_native_tools_and_budget_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: ProxyEngineCommand,
+        }
+
+        for subcmd in [
+            "serve-radiance",
+            "serve-llamacpp",
+            "serve-sglang",
+            "serve-mlx",
+            "serve-strata",
+            "serve-basalt",
+        ] {
+            let parsed = TestCli::try_parse_from([
+                "aimee-native",
+                subcmd,
+                "--native-tools",
+                "--native-budget-tokens",
+                "24576",
+                "--limit-tokens",
+                "4096",
+                "--store",
+                "all",
+            ])
+            .unwrap_or_else(|e| panic!("failed to parse {subcmd}: {e}"));
+            assert_eq!(parsed.cmd.subcommand_name(), subcmd);
+        }
     }
 }

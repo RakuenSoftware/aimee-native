@@ -7,6 +7,9 @@
 //! when the authority is unreachable), upstream forwarding, and SSE streaming
 //! so individual engines only implement their bank-sync hook.
 
+use super::sse_stream::{
+    ChannelReader, consume_sse_hop, finish_sse_stream, post_json_cancellable, send_sse_done,
+};
 use super::{MemoryContext, MemoryPolicy, extract_task_hint, fetch_effective_memory};
 use crate::Config;
 use crate::native_tools::{
@@ -17,26 +20,56 @@ use crate::native_tools::{
     is_runtime_executable, render_tool_bank_for_model, strip_completed_think,
 };
 use crate::primitive::Primitive;
+use crate::thin_client::is_authority_denied;
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
+/// Upstream HTTP timeout for inference requests (long enough to cover
+/// cold-cache 200k-262k prefills plus multi-minute reasoning completions).
+const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// Periodic SSE comment interval while waiting on upstream prefill so
+/// intermediate proxies stay alive and dead downstream peers (`CLOSE-WAIT`)
+/// are detected and propagated to cancel the upstream inference request.
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Minimum completion headroom (tokens) required for normal/reasoning turns so
+/// an inference engine that silently clamps `max_tokens` to `max_model_len - prompt`
+/// cannot trap clients in tiny reasoning-only `finish_reason: "length"` loops
+/// instead of triggering context-overflow compaction.
+const MIN_COMPLETION_HEADROOM_TOKENS: u64 = 4096;
+
+/// Upper bound on caller-requested `max_tokens` enforced as required completion
+/// headroom (so compaction/reasoning requests asking for 10k–32k tokens cannot
+/// be silently squeezed down to ~7–8k and fail mid-`<think>` with `finish=length`
+/// instead of returning HTTP 400 `context_length_exceeded` to shrink & retry).
+const MAX_ENFORCED_HEADROOM_TOKENS: u64 = 16_384;
+
+/// Short timeout for upstream `/tokenize` context-headroom preflight probes.
+const TOKENIZE_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a fetched Slot 1 `NativeToolsBank` stays fresh before re-fetching
+/// from `/v1/native/tools` (bypassed on `X-Aimee-Refresh-Tools: true` and
+/// evicted immediately on any HTTP 401/403 authority denial).
+const TOOLS_BANK_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// In-memory cache of the last successfully fetched static Slot 0 (persona/role
-/// instructions) and Slot 1 (`NativeToolsBank`) so transient `/v1/native/primitive`
-/// or `/v1/native/tools` outages never drop or mutate `native_bank_id` mid-session
-/// and bust the upstream engine's KV prefix cache.
+/// instructions) and Slot 1 (`NativeToolsBank`) so warm turns avoid redundant
+/// `/v1/native/tools` calls and transient outages never drop `native_bank_id`
+/// mid-session. Evicted immediately on explicit authority denial (HTTP 401/403).
 type Slot0Key = (Option<String>, Option<String>);
 
 #[derive(Default)]
 struct StaticBankFallbackCache {
     slot0: Mutex<HashMap<Slot0Key, String>>,
-    tools: Mutex<Option<NativeToolsBank>>,
+    tools: Mutex<Option<(Instant, NativeToolsBank)>>,
 }
 
 impl StaticBankFallbackCache {
@@ -44,28 +77,91 @@ impl StaticBankFallbackCache {
         if instructions.trim().is_empty() {
             return;
         }
-        if let Ok(mut map) = self.slot0.lock() {
-            map.insert(
-                (persona.map(str::to_string), role.map(str::to_string)),
-                instructions.to_string(),
-            );
-        }
+        let mut map = self.slot0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            (persona.map(str::to_string), role.map(str::to_string)),
+            instructions.to_string(),
+        );
     }
 
     fn get_slot0(&self, persona: Option<&str>, role: Option<&str>) -> Option<String> {
-        let map = self.slot0.lock().ok()?;
+        let map = self.slot0.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&(persona.map(str::to_string), role.map(str::to_string)))
             .cloned()
     }
 
     fn remember_tools(&self, bank: &NativeToolsBank) {
-        if let Ok(mut guard) = self.tools.lock() {
-            *guard = Some(bank.clone());
-        }
+        let mut guard = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), bank.clone()));
     }
 
-    fn get_tools(&self) -> Option<NativeToolsBank> {
-        self.tools.lock().ok().and_then(|g| g.clone())
+    fn get_fresh_tools(&self) -> Option<NativeToolsBank> {
+        let guard = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() <= TOOLS_BANK_CACHE_TTL)
+            .map(|(_, bank)| bank.clone())
+    }
+
+    fn get_fallback_tools(&self) -> Option<NativeToolsBank> {
+        let guard = self.tools.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|(_, bank)| bank.clone())
+    }
+
+    fn clear(&self) {
+        self.slot0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Parsed `X-Aimee-*` request headers overriding per-turn memory/tool behavior.
+struct AimeeHeaders {
+    persona: Option<String>,
+    role: Option<String>,
+    project: Option<String>,
+    workspace: Option<String>,
+    cwd: Option<String>,
+    native_tools: bool,
+    native_budget: u32,
+    refresh_tools: bool,
+}
+
+impl AimeeHeaders {
+    fn from_request(req: &tiny_http::Request, policy: &MemoryPolicy) -> Self {
+        let mut parsed = Self {
+            persona: None,
+            role: None,
+            project: None,
+            workspace: None,
+            cwd: None,
+            native_tools: policy.native_tools,
+            native_budget: policy.native_budget_tokens,
+            refresh_tools: false,
+        };
+        for h in req.headers() {
+            let val = h.value.as_str().trim();
+            if h.field.equiv("X-Aimee-Persona") && !val.is_empty() {
+                parsed.persona = Some(val.to_string());
+            } else if h.field.equiv("X-Aimee-Role") && !val.is_empty() {
+                parsed.role = Some(val.to_string());
+            } else if h.field.equiv("X-Aimee-Project") && !val.is_empty() {
+                parsed.project = Some(val.to_string());
+            } else if h.field.equiv("X-Aimee-Workspace") && !val.is_empty() {
+                parsed.workspace = Some(val.to_string());
+            } else if h.field.equiv("X-Aimee-Cwd") && !val.is_empty() {
+                parsed.cwd = Some(val.to_string());
+            } else if h.field.equiv("X-Aimee-Native-Tools") {
+                parsed.native_tools = matches!(val, "1" | "true" | "yes" | "on");
+            } else if h.field.equiv("X-Aimee-Refresh-Tools") {
+                parsed.refresh_tools = matches!(val, "1" | "true" | "yes" | "on");
+            } else if h.field.equiv("X-Aimee-Native-Budget")
+                && let Ok(n) = val.parse::<u32>()
+                && n >= 512
+            {
+                parsed.native_budget = n;
+            }
+        }
+        parsed
     }
 }
 
@@ -84,6 +180,13 @@ pub trait BridgeBackend: Send + Sync + 'static {
     /// (on top of `/v1/models`, `/health`, `/v1/health`).
     fn extra_get_routes(&self) -> &[&str] {
         &[]
+    }
+
+    /// Approximate or exact token count of any out-of-band native bank
+    /// attached to `body` (e.g. Radiance `native_bank_id`) that consumes
+    /// `max_model_len` alongside `body["messages"]`.
+    fn attached_bank_tokens(&self, _model: &str, _body: &Value) -> u64 {
+        0
     }
 
     /// Sync/prepare the Aimee native memory bank on the upstream engine and
@@ -188,6 +291,57 @@ pub fn json_error(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> 
         .with_header(header)
 }
 
+fn json_context_overflow_error(msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(&json!({
+        "error": {
+            "message": msg,
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded"
+        }
+    }))
+    .unwrap_or_default();
+    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+    Response::from_data(body)
+        .with_status_code(StatusCode(400))
+        .with_header(header)
+}
+
+/// Shared runtime caches owned by a running HTTP bridge instance.
+struct BridgeState {
+    read_cache: Arc<ReadResultCache>,
+    telemetry: Arc<NativeToolsTelemetry>,
+    static_cache: Arc<StaticBankFallbackCache>,
+    model_max_len: Mutex<HashMap<String, u64>>,
+}
+
+impl BridgeState {
+    fn new() -> Self {
+        Self {
+            read_cache: Arc::new(ReadResultCache::new(Duration::from_secs(15), 128)),
+            telemetry: Arc::new(NativeToolsTelemetry::default()),
+            static_cache: Arc::new(StaticBankFallbackCache::default()),
+            model_max_len: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn remember_model_max_len(&self, model: &str, max_model_len: u64) {
+        if max_model_len > 0 {
+            self.model_max_len
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(model.to_string(), max_model_len);
+        }
+    }
+
+    fn cached_model_max_len(&self, model: &str) -> Option<u64> {
+        self.model_max_len
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model)
+            .copied()
+    }
+}
+
 /// Bind `listen` and serve requests through `backend` until stopped.
 pub fn serve_bridge<B: BridgeBackend>(
     listen: &str,
@@ -199,15 +353,14 @@ pub fn serve_bridge<B: BridgeBackend>(
     let server =
         Server::http(listen).map_err(|e| anyhow::anyhow!("failed to bind {listen}: {e}"))?;
     let http = Client::builder()
-        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(UPSTREAM_HTTP_TIMEOUT)
         .build()
         .context("failed to build HTTP client")?;
     let conn = Arc::new(connection);
     let policy = Arc::new(policy);
     let backend = Arc::new(backend);
-    let read_cache = Arc::new(ReadResultCache::new(Duration::from_secs(15), 128));
-    let telemetry = Arc::new(NativeToolsTelemetry::default());
-    let static_cache = Arc::new(StaticBankFallbackCache::default());
+    let state = Arc::new(BridgeState::new());
 
     eprintln!(
         "Aimee Native ({}): listening on http://{} -> {} (store={})",
@@ -222,9 +375,7 @@ pub fn serve_bridge<B: BridgeBackend>(
         let conn = conn.clone();
         let policy = policy.clone();
         let backend = backend.clone();
-        let read_cache = read_cache.clone();
-        let telemetry = telemetry.clone();
-        let static_cache = static_cache.clone();
+        let state = state.clone();
         std::thread::spawn(move || {
             if let Err(e) = handle_bridge_request_with_state(
                 request,
@@ -232,9 +383,7 @@ pub fn serve_bridge<B: BridgeBackend>(
                 &conn,
                 &policy,
                 backend.as_ref(),
-                Some(&read_cache),
-                Some(&telemetry),
-                Some(&static_cache),
+                Some(&state),
             ) {
                 eprintln!("Aimee Native ({}) error: {e:#}", backend.display_name());
             }
@@ -251,26 +400,419 @@ pub fn handle_bridge_request<B: BridgeBackend>(
     policy: &MemoryPolicy,
     backend: &B,
 ) -> Result<()> {
-    handle_bridge_request_with_state(req, http, conn, policy, backend, None, None, None)
+    handle_bridge_request_with_state(req, http, conn, policy, backend, None)
+}
+
+fn proxy_get_request(req: tiny_http::Request, http: &Client, url: &str) -> Result<()> {
+    let upstream = http.get(url).send()?;
+    let status = upstream.status().as_u16();
+    let ct = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let bytes = upstream.bytes()?.to_vec();
+    let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
+    req.respond(
+        Response::from_data(bytes)
+            .with_status_code(StatusCode(status))
+            .with_header(header),
+    )?;
+    Ok(())
+}
+
+/// Token budget reserved by `aimee-native` for Slot 0/1/2 native banks when
+/// advertising client-usable `max_model_len` on `GET /v1/models`.
+fn advertised_native_reserve_tokens(policy: &MemoryPolicy) -> u64 {
+    if policy.native_tools {
+        u64::from(policy.native_budget_tokens.max(policy.limit_tokens))
+    } else {
+        u64::from(policy.limit_tokens)
+    }
+}
+
+fn adjust_models_payload(bytes: &[u8], policy: &MemoryPolicy, state: Option<&BridgeState>) -> Option<Vec<u8>> {
+    let mut parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let reserve = advertised_native_reserve_tokens(policy);
+    let data = parsed.get_mut("data").and_then(Value::as_array_mut)?;
+    let mut modified = false;
+    for entry in data.iter_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let raw_max = obj.get("max_model_len").and_then(Value::as_u64);
+        if let (Some(id), Some(max_len)) = (obj.get("id").and_then(Value::as_str), raw_max) {
+            if let Some(st) = state {
+                st.remember_model_max_len(id, max_len);
+            }
+            if reserve > 0 && max_len > reserve.saturating_mul(2) {
+                obj.insert(
+                    "max_model_len".to_string(),
+                    Value::from(max_len - reserve),
+                );
+                modified = true;
+            }
+        }
+    }
+    if modified {
+        serde_json::to_vec(&parsed).ok()
+    } else {
+        None
+    }
+}
+
+fn proxy_models_request(
+    req: tiny_http::Request,
+    http: &Client,
+    url: &str,
+    policy: &MemoryPolicy,
+    state: Option<&BridgeState>,
+) -> Result<()> {
+    let upstream = http.get(url).send()?;
+    let status = upstream.status().as_u16();
+    let ct = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let mut bytes = upstream.bytes()?.to_vec();
+    if status == 200
+        && let Some(adjusted) = adjust_models_payload(&bytes, policy, state)
+    {
+        bytes = adjusted;
+    }
+    let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
+    req.respond(
+        Response::from_data(bytes)
+            .with_status_code(StatusCode(status))
+            .with_header(header),
+    )?;
+    Ok(())
+}
+
+/// Preflight guard against context-window starvation on engines (like Radiance)
+/// that silently clamp `max_tokens` to `max_model_len - prompt_tokens` instead
+/// of returning HTTP 400 `context_length_exceeded`.
+///
+/// Runs only when a request is plausibly near the context ceiling (large raw
+/// payload or already-clamped `max_tokens`), so normal turns incur zero extra
+/// round-trips. If the upstream engine does not expose `/tokenize`, degrades
+/// gracefully without blocking the request.
+#[allow(clippy::too_many_arguments)]
+fn check_context_headroom(
+    http: &Client,
+    base: &str,
+    model: &str,
+    body: &Value,
+    raw_bytes: usize,
+    bank_tokens: u64,
+    skip_injection: bool,
+    state: Option<&BridgeState>,
+) -> std::result::Result<(), String> {
+    let requested_max_tokens = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64);
+    let cached_max = state.and_then(|s| s.cached_model_max_len(model));
+    let byte_threshold = match cached_max {
+        // Dense hex/disassembly/JSON can tokenize at ~2 bytes/token; trigger
+        // exact tokenization conservatively once raw bytes pass 1.5 * max_len.
+        Some(max_len) => (max_len as usize).saturating_mul(3) / 2,
+        None => 128 * 1024,
+    };
+    let clamped_max_tokens = !skip_injection
+        && requested_max_tokens.is_some_and(|m| m > 0 && m < MAX_ENFORCED_HEADROOM_TOKENS);
+    if raw_bytes < byte_threshold && !clamped_max_tokens {
+        return Ok(());
+    }
+
+    let Some(messages) = body.get("messages") else {
+        return Ok(());
+    };
+    let mut tok_req = json!({
+        "model": model,
+        "messages": messages,
+    });
+    if let Some(tools) = body.get("tools")
+        && let Some(obj) = tok_req.as_object_mut()
+    {
+        obj.insert("tools".to_string(), tools.clone());
+    }
+    let Ok(resp) = http
+        .post(format!("{base}/tokenize"))
+        .timeout(TOKENIZE_PREFLIGHT_TIMEOUT)
+        .json(&tok_req)
+        .send()
+    else {
+        return Ok(());
+    };
+    if !resp.status().is_success() {
+        return Ok(());
+    }
+    let Ok(tok_json) = resp.json::<Value>() else {
+        return Ok(());
+    };
+    let Some(prompt_tokens) = tok_json.get("count").and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    let max_model_len = tok_json
+        .get("max_model_len")
+        .and_then(Value::as_u64)
+        .or(cached_max)
+        .unwrap_or(0);
+    if max_model_len == 0 {
+        return Ok(());
+    }
+    if let Some(st) = state {
+        st.remember_model_max_len(model, max_model_len);
+    }
+
+    let total_prompt_tokens = prompt_tokens.saturating_add(bank_tokens);
+    let remaining = max_model_len.saturating_sub(total_prompt_tokens);
+    let required_headroom = if skip_injection {
+        requested_max_tokens.unwrap_or(256).clamp(64, 512)
+    } else {
+        let requested_floor = requested_max_tokens
+            .unwrap_or(0)
+            .min(MAX_ENFORCED_HEADROOM_TOKENS);
+        MIN_COMPLETION_HEADROOM_TOKENS
+            .max(requested_floor)
+            .min((max_model_len / 4).max(64))
+    };
+
+    if total_prompt_tokens >= max_model_len || remaining < required_headroom {
+        return Err(format!(
+            "This model's maximum context length is {max_model_len} tokens. However, your messages resulted in {total_prompt_tokens} tokens ({prompt_tokens} prompt + {bank_tokens} native bank), leaving only {remaining} tokens for completion (minimum required is {required_headroom})."
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_turn_primitive(
+    http: &Client,
+    conn: &Config,
+    policy: &MemoryPolicy,
+    ctx: &MemoryContext<'_>,
+    static_cache: Option<&StaticBankFallbackCache>,
+) -> std::result::Result<Option<Primitive>, (u16, String)> {
+    match fetch_effective_memory(http, conn, policy, ctx, None) {
+        Ok(mut p) => {
+            if let Some(sc) = static_cache {
+                if let Some(instr) = p.instructions.as_deref() {
+                    sc.remember_slot0(ctx.persona, ctx.role, instr);
+                } else if let Some(cached) = sc.get_slot0(ctx.persona, ctx.role) {
+                    p.instructions = Some(cached);
+                }
+            }
+            Ok(Some(p))
+        }
+        Err(e) if is_authority_denied(&e) => {
+            if let Some(sc) = static_cache {
+                sc.clear();
+            }
+            Err((503, format!("Aimee memory authority denied access: {e}")))
+        }
+        Err(e) => {
+            let cached_slot0 = static_cache.and_then(|sc| sc.get_slot0(ctx.persona, ctx.role));
+            eprintln!(
+                "aimee-native: memory authority unavailable; continuing without Slot 2 recall ({e})"
+            );
+            Ok(cached_slot0.map(|instr| Primitive {
+                schema: 1,
+                instructions: Some(instr),
+                tool_bank: None,
+                tool_bank_digest: None,
+                prefetch_hints: Vec::new(),
+                prefetch_context: None,
+                records: Vec::new(),
+            }))
+        }
+    }
+}
+
+fn resolve_prefetch_hints(
+    http: &Client,
+    conn: &Config,
+    ctx: &MemoryContext<'_>,
+    bank: &NativeToolsBank,
+    primitive: &mut Primitive,
+    state: Option<&BridgeState>,
+) {
+    if (ctx.project.is_none() && ctx.workspace.is_none() && ctx.cwd.is_none())
+        || primitive.prefetch_hints.is_empty()
+    {
+        return;
+    }
+    let pf_calls: Vec<ParsedCliCall> = primitive
+        .prefetch_hints
+        .iter()
+        .take(2)
+        .enumerate()
+        .map(|(i, h)| ParsedCliCall {
+            id: format!("prefetch_{i}"),
+            command: if h.kind == "path" {
+                "index structure".into()
+            } else {
+                "index find".into()
+            },
+            args: vec![h.value.clone()],
+        })
+        .collect();
+    let pf_batch: Vec<_> = pf_calls
+        .iter()
+        .filter_map(|c| {
+            bank.lookup(&c.command)
+                .filter(|spec| spec.execution == "runtime_read")
+                .map(|spec| (c, spec))
+        })
+        .collect();
+    if pf_batch.is_empty() {
+        return;
+    }
+    let pf_res = execute_runtime_batch(
+        http,
+        conn,
+        &pf_batch,
+        512,
+        state.map(|s| s.read_cache.as_ref()),
+        state.map(|s| s.telemetry.as_ref()),
+        ctx.project,
+        ctx.workspace,
+        ctx.cwd,
+    );
+    let mut lines = Vec::new();
+    for ((call, _), val) in pf_batch.iter().zip(pf_res.iter()) {
+        if val.get("error").is_none() {
+            if let Some(s) = state {
+                s.telemetry.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            lines.push(format!(
+                "- [prefetch {} {}] {}",
+                call.command,
+                call.args.join(" "),
+                val
+            ));
+        }
+    }
+    if !lines.is_empty() {
+        primitive.prefetch_context = Some(lines.join("\n"));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_and_attach_native_tools(
+    http: &Client,
+    conn: &Config,
+    ctx: &MemoryContext<'_>,
+    model: &str,
+    headers: &AimeeHeaders,
+    primitive: &mut Option<Primitive>,
+    body: &mut Value,
+    state: Option<&BridgeState>,
+) -> std::result::Result<Option<NativeToolsBank>, (u16, String)> {
+    let static_cache = state.map(|s| s.static_cache.as_ref());
+    let cached_fresh = if !headers.refresh_tools {
+        static_cache.and_then(StaticBankFallbackCache::get_fresh_tools)
+    } else {
+        None
+    };
+    let fetched_bank = if let Some(fresh) = cached_fresh {
+        Some(fresh)
+    } else {
+        let tools_req = ToolsFetchRequest {
+            native_budget_tokens: headers.native_budget,
+            ..ToolsFetchRequest::default()
+        };
+        match fetch_native_tools(http, conn, &tools_req) {
+            Ok(bank) => {
+                if let Some(sc) = static_cache {
+                    sc.remember_tools(&bank);
+                }
+                Some(bank)
+            }
+            Err(e) if is_authority_denied(&e) => {
+                if let Some(sc) = static_cache {
+                    sc.clear();
+                }
+                return Err((503, format!("Aimee native tools authority denied access: {e}")));
+            }
+            Err(e) => {
+                eprintln!(
+                    "aimee-native: native tools authority unavailable; checking cached static bank ({e})"
+                );
+                static_cache.and_then(StaticBankFallbackCache::get_fallback_tools)
+            }
+        }
+    };
+
+    let Some(bank) = fetched_bank else {
+        return Ok(None);
+    };
+
+    if let Some(p) = primitive.as_mut() {
+        resolve_prefetch_hints(http, conn, ctx, &bank, p, state);
+    }
+
+    let rendered = render_tool_bank_for_model(model, &bank);
+    let slot0_tok = primitive
+        .as_ref()
+        .and_then(|p| p.instructions.as_deref())
+        .map(estimate_tokens)
+        .unwrap_or(0);
+    let slot1_tok = estimate_tokens(&rendered);
+    let slot2_tok: u32 = primitive
+        .as_ref()
+        .map(|p| {
+            p.records
+                .iter()
+                .map(|r| estimate_tokens(&r.content))
+                .sum::<u32>()
+                + p.prefetch_context
+                    .as_deref()
+                    .map(estimate_tokens)
+                    .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    if let Err(e) = check_combined_native_budget(headers.native_budget, slot0_tok, slot1_tok, slot2_tok)
+    {
+        return Err((400, format!("{e}")));
+    }
+
+    if let Some(p) = primitive.as_mut() {
+        p.tool_bank = Some(rendered);
+        p.tool_bank_digest = Some(bank.digest.clone());
+    } else {
+        *primitive = Some(Primitive {
+            schema: 1,
+            instructions: None,
+            tool_bank: Some(rendered),
+            tool_bank_digest: Some(bank.digest.clone()),
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
+            records: Vec::new(),
+        });
+    }
+    attach_triggered_grammar(model, &bank, body);
+    inject_aimee_cli_tool(body, &bank);
+    Ok(Some(bank))
+}
+
 fn handle_bridge_request_with_state<B: BridgeBackend>(
     mut req: tiny_http::Request,
     http: &Client,
     conn: &Config,
     policy: &MemoryPolicy,
     backend: &B,
-    read_cache: Option<&ReadResultCache>,
-    telemetry: Option<&NativeToolsTelemetry>,
-    static_cache: Option<&StaticBankFallbackCache>,
+    state: Option<&Arc<BridgeState>>,
 ) -> Result<()> {
     let base = backend.upstream_url().trim_end_matches('/');
     let path = req.url().to_string();
 
     if *req.method() == Method::Get && path == "/v1/native/telemetry" {
-        let snap = telemetry
-            .map(|t| t.snapshot())
+        let snap = state
+            .map(|s| s.telemetry.snapshot())
             .unwrap_or_else(|| NativeToolsTelemetry::default().snapshot());
         let bytes = serde_json::to_vec(&snap).unwrap_or_default();
         let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
@@ -282,70 +824,26 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
         return Ok(());
     }
 
-    let is_passthrough_get = matches!(path.as_str(), "/v1/models" | "/health" | "/v1/health")
-        || backend.extra_get_routes().iter().any(|r| *r == path);
-    if *req.method() == Method::Get && is_passthrough_get {
-        let upstream = http.get(format!("{base}{path}")).send()?;
-        let status = upstream.status().as_u16();
-        let ct = upstream
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        let bytes = upstream.bytes()?.to_vec();
-        let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
-        req.respond(
-            Response::from_data(bytes)
-                .with_status_code(StatusCode(status))
-                .with_header(header),
-        )?;
-        return Ok(());
+    if *req.method() == Method::Get && path == "/v1/models" {
+        return proxy_models_request(
+            req,
+            http,
+            &format!("{base}{path}"),
+            policy,
+            state.map(Arc::as_ref),
+        );
     }
 
-    if *req.method() == Method::Post && matches!(path.as_str(), "/v1/chat/completions" | "/chat/completions") {
-        let mut req_persona: Option<String> = None;
-        let mut req_role: Option<String> = None;
-        let mut req_project: Option<String> = None;
-        let mut req_workspace: Option<String> = None;
-        let mut req_cwd: Option<String> = None;
-        let mut req_native_tools = policy.native_tools;
-        let mut req_native_budget = policy.native_budget_tokens;
-        for h in req.headers() {
-            if h.field.equiv("X-Aimee-Persona") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_persona = Some(v.to_string());
-                }
-            } else if h.field.equiv("X-Aimee-Role") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_role = Some(v.to_string());
-                }
-            } else if h.field.equiv("X-Aimee-Project") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_project = Some(v.to_string());
-                }
-            } else if h.field.equiv("X-Aimee-Workspace") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_workspace = Some(v.to_string());
-                }
-            } else if h.field.equiv("X-Aimee-Cwd") {
-                let v = h.value.as_str().trim();
-                if !v.is_empty() {
-                    req_cwd = Some(v.to_string());
-                }
-            } else if h.field.equiv("X-Aimee-Native-Tools") {
-                let v = h.value.as_str().trim();
-                req_native_tools = matches!(v, "1" | "true" | "yes" | "on");
-            } else if h.field.equiv("X-Aimee-Native-Budget")
-                && let Ok(n) = h.value.as_str().trim().parse::<u32>()
-                    && n >= 512 {
-                        req_native_budget = n;
-                    }
-        }
+    let is_passthrough_get = matches!(path.as_str(), "/health" | "/v1/health")
+        || backend.extra_get_routes().iter().any(|r| *r == path);
+    if *req.method() == Method::Get && is_passthrough_get {
+        return proxy_get_request(req, http, &format!("{base}{path}"));
+    }
+
+    if *req.method() == Method::Post
+        && matches!(path.as_str(), "/v1/chat/completions" | "/chat/completions")
+    {
+        let mut headers = AimeeHeaders::from_request(&req, policy);
         let mut raw = Vec::new();
         req.as_reader().take(64 * 1024 * 1024).read_to_end(&mut raw)?;
         let mut body: Value = match serde_json::from_slice(&raw) {
@@ -370,185 +868,65 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
         }
 
         strip_volatile_system_headers(&mut body);
+        sanitize_empty_assistant_messages(&mut body);
         let skip_injection = is_short_utility_request(&body);
         let task_hint = extract_task_hint(&body);
-        if req_project.is_none() || req_cwd.is_none() {
+        if headers.project.is_none() || headers.cwd.is_none() {
             let (inferred_project, inferred_cwd) = extract_project_hint(&body);
-            if req_project.is_none() {
-                req_project = inferred_project;
+            if headers.project.is_none() {
+                headers.project = inferred_project;
             }
-            if req_cwd.is_none() {
-                req_cwd = inferred_cwd;
+            if headers.cwd.is_none() {
+                headers.cwd = inferred_cwd;
             }
         }
         let ctx = MemoryContext {
             query: task_hint.as_deref(),
-            persona: req_persona.as_deref(),
-            role: req_role.as_deref(),
-            project: req_project.as_deref(),
-            workspace: req_workspace.as_deref(),
-            cwd: req_cwd.as_deref(),
+            persona: headers.persona.as_deref(),
+            role: headers.role.as_deref(),
+            project: headers.project.as_deref(),
+            workspace: headers.workspace.as_deref(),
+            cwd: headers.cwd.as_deref(),
         };
-        let mut primitive: Option<Primitive> = if skip_injection {
+
+        let mut primitive = if skip_injection {
             None
         } else {
-            match fetch_effective_memory(http, conn, policy, &ctx, None) {
-                Ok(mut p) => {
-                    if let Some(sc) = static_cache {
-                        if let Some(instr) = p.instructions.as_deref() {
-                            sc.remember_slot0(ctx.persona, ctx.role, instr);
-                        } else if let Some(cached) = sc.get_slot0(ctx.persona, ctx.role) {
-                            p.instructions = Some(cached);
-                        }
-                    }
-                    Some(p)
-                }
-                Err(e) => {
-                    let cached_slot0 =
-                        static_cache.and_then(|sc| sc.get_slot0(ctx.persona, ctx.role));
-                    eprintln!(
-                        "aimee-native: memory authority unavailable; continuing without Slot 2 recall ({e})"
-                    );
-                    cached_slot0.map(|instr| Primitive {
-                        schema: 1,
-                        instructions: Some(instr),
-                        tool_bank: None,
-                        tool_bank_digest: None,
-                        prefetch_hints: Vec::new(),
-                        prefetch_context: None,
-                        records: Vec::new(),
-                    })
+            match resolve_turn_primitive(
+                http,
+                conn,
+                policy,
+                &ctx,
+                state.map(|s| s.static_cache.as_ref()),
+            ) {
+                Ok(p) => p,
+                Err((status, msg)) => {
+                    req.respond(json_error(status, &msg))?;
+                    return Ok(());
                 }
             }
         };
 
-        let mut active_tools_bank: Option<NativeToolsBank> = None;
-        if req_native_tools && !skip_injection {
-            let tools_req = ToolsFetchRequest {
-                native_budget_tokens: req_native_budget,
-                ..ToolsFetchRequest::default()
-            };
-            let fetched_bank = match fetch_native_tools(http, conn, &tools_req) {
-                Ok(bank) => {
-                    if let Some(sc) = static_cache {
-                        sc.remember_tools(&bank);
-                    }
-                    Some(bank)
+        let active_tools_bank = if headers.native_tools && !skip_injection {
+            match resolve_and_attach_native_tools(
+                http,
+                conn,
+                &ctx,
+                &model,
+                &headers,
+                &mut primitive,
+                &mut body,
+                state.map(Arc::as_ref),
+            ) {
+                Ok(bank) => bank,
+                Err((status, msg)) => {
+                    req.respond(json_error(status, &msg))?;
+                    return Ok(());
                 }
-                Err(e) => {
-                    eprintln!(
-                        "aimee-native: native tools authority unavailable; checking cached static bank ({e})"
-                    );
-                    static_cache.and_then(StaticBankFallbackCache::get_tools)
-                }
-            };
-            if let Some(bank) = fetched_bank {
-                    // Resolve up to 2 speculative prefetch hints into Slot 2 (bounded + cached),
-                    // only when we have project/workspace/cwd context so index.* doesn't 502.
-                    if (ctx.project.is_some() || ctx.workspace.is_some() || ctx.cwd.is_some())
-                        && let Some(ref mut p) = primitive
-                        && !p.prefetch_hints.is_empty()
-                    {
-                        let mut pf_calls: Vec<ParsedCliCall> = Vec::new();
-                        for (i, h) in p.prefetch_hints.iter().take(2).enumerate() {
-                            let cmd = if h.kind == "path" {
-                                "index structure"
-                            } else {
-                                "index find"
-                            };
-                            pf_calls.push(ParsedCliCall {
-                                id: format!("prefetch_{i}"),
-                                command: cmd.into(),
-                                args: vec![h.value.clone()],
-                            });
-                        }
-                        let mut pf_batch = Vec::new();
-                        for c in &pf_calls {
-                            if let Some(spec) = bank.lookup(&c.command)
-                                && spec.execution == "runtime_read" {
-                                    pf_batch.push((c, spec));
-                                }
-                        }
-                        if !pf_batch.is_empty() {
-                            let pf_res = execute_runtime_batch(
-                                http,
-                                conn,
-                                &pf_batch,
-                                512,
-                                read_cache,
-                                telemetry,
-                                ctx.project,
-                                ctx.workspace,
-                                ctx.cwd,
-                            );
-                            let mut lines = Vec::new();
-                            for ((call, _), val) in pf_batch.iter().zip(pf_res.iter()) {
-                                if val.get("error").is_none() {
-                                    if let Some(t) = telemetry {
-                                        t.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    lines.push(format!(
-                                        "- [prefetch {} {}] {}",
-                                        call.command,
-                                        call.args.join(" "),
-                                        val
-                                    ));
-                                }
-                            }
-                            if !lines.is_empty() {
-                                p.prefetch_context = Some(lines.join("\n"));
-                            }
-                        }
-                    }
-
-                    let rendered = render_tool_bank_for_model(&model, &bank);
-                    let slot0_tok = primitive
-                        .as_ref()
-                        .and_then(|p| p.instructions.as_deref())
-                        .map(estimate_tokens)
-                        .unwrap_or(0);
-                    let slot1_tok = estimate_tokens(&rendered);
-                    let slot2_tok: u32 = primitive
-                        .as_ref()
-                        .map(|p| {
-                            p.records
-                                .iter()
-                                .map(|r| estimate_tokens(&r.content))
-                                .sum::<u32>()
-                                + p.prefetch_context
-                                    .as_deref()
-                                    .map(estimate_tokens)
-                                    .unwrap_or(0)
-                        })
-                        .unwrap_or(0);
-                    if let Err(e) = check_combined_native_budget(
-                        req_native_budget,
-                        slot0_tok,
-                        slot1_tok,
-                        slot2_tok,
-                    ) {
-                        req.respond(json_error(400, &format!("{e}")))?;
-                        return Ok(());
-                    }
-                    if let Some(ref mut p) = primitive {
-                        p.tool_bank = Some(rendered);
-                        p.tool_bank_digest = Some(bank.digest.clone());
-                    } else {
-                        primitive = Some(Primitive {
-                            schema: 1,
-                            instructions: None,
-                            tool_bank: Some(rendered),
-                            tool_bank_digest: Some(bank.digest.clone()),
-                            prefetch_hints: Vec::new(),
-                            prefetch_context: None,
-                            records: Vec::new(),
-                        });
-                    }
-                    attach_triggered_grammar(&model, &bank, &mut body);
-                    inject_aimee_cli_tool(&mut body, &bank);
-                    active_tools_bank = Some(bank);
             }
-        }
+        } else {
+            None
+        };
 
         if let Some(ref primitive) = primitive
             && let Err(e) = backend.prepare_and_attach(http, &model, primitive, &mut body)
@@ -559,12 +937,26 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             ))?;
             return Ok(());
         }
+        let bank_tokens = backend.attached_bank_tokens(&model, &body);
+        if let Err(overflow_msg) = check_context_headroom(
+            http,
+            base,
+            &model,
+            &body,
+            raw.len(),
+            bank_tokens,
+            skip_injection,
+            state.map(Arc::as_ref),
+        ) {
+            req.respond(json_context_overflow_error(&overflow_msg))?;
+            return Ok(());
+        }
         if std::env::var_os("AIMEE_NATIVE_DEBUG_PREFIX").is_some() {
             log_prefix_fingerprint(&body);
         }
 
         let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-        if let Some(ref bank) = active_tools_bank {
+        if let Some(bank) = active_tools_bank {
             return run_hybrid_cli_loop(
                 req,
                 http,
@@ -574,28 +966,55 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 bank,
                 body,
                 is_stream,
-                read_cache,
-                telemetry,
-                ctx.project,
-                ctx.workspace,
-                ctx.cwd,
+                state.cloned(),
+                headers.project,
+                headers.workspace,
+                headers.cwd,
             );
         }
 
-        let upstream = http
-            .post(format!("{base}{path}"))
-            .header("Content-Type", "application/json")
-            .body(serde_json::to_vec(&body)?)
-            .send()?;
-        let status = upstream.status().as_u16();
-        let ct = upstream
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
+        let payload = serde_json::to_vec(&body)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let upstream = post_json_cancellable(
+            http,
+            &format!("{base}{path}"),
+            &payload,
+            cancel.clone(),
+            UPSTREAM_HTTP_TIMEOUT,
+        )?;
+        let status = upstream.status;
+        let ct = upstream.content_type.clone();
         let header = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()).unwrap();
-        let response = Response::new(StatusCode(status), vec![header], upstream, None, None);
+        if status == 200 && upstream.is_event_stream() {
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            let mut body_reader = upstream.body;
+            let cancel_bg = cancel.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while !cancel_bg.load(Ordering::Acquire) {
+                    match body_reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                cancel_bg.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let response = Response::new(
+                StatusCode(200),
+                vec![header],
+                ChannelReader::with_keepalive(rx, SSE_KEEPALIVE_INTERVAL, cancel),
+                None,
+                None,
+            );
+            req.respond(response)?;
+            return Ok(());
+        }
+        let response = Response::new(StatusCode(status), vec![header], upstream.body, None, None);
         req.respond(response)?;
         return Ok(());
     }
@@ -615,18 +1034,20 @@ fn respond_completion_or_sse(
     parsed: Option<&Value>,
     as_sse: bool,
 ) -> Result<()> {
-    if as_sse && status == 200
-        && let Some(v) = parsed {
-            let sse = completion_to_sse_bytes(v);
-            let header =
-                Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
-            req.respond(
-                Response::from_data(sse)
-                    .with_status_code(StatusCode(200))
-                    .with_header(header),
-            )?;
-            return Ok(());
-        }
+    if as_sse
+        && status == 200
+        && let Some(v) = parsed
+    {
+        let sse = completion_to_sse_bytes(v);
+        let header =
+            Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
+        req.respond(
+            Response::from_data(sse)
+                .with_status_code(StatusCode(200))
+                .with_header(header),
+        )?;
+        return Ok(());
+    }
     let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
     req.respond(
         Response::from_data(raw_bytes)
@@ -636,11 +1057,179 @@ fn respond_completion_or_sse(
     Ok(())
 }
 
-/// Bounded hybrid CLI loop (supports both `stream: false` and `stream: true`):
-/// executes server-declared `runtime_read` calls concurrently (fan-out, batch = 1 hop)
-/// via enrolled `POST /v1/commands/<method>` (`for_model: true`) with short-TTL caching,
-/// prunes completed `<think>` blocks, enforces dedup + `max_hops`, and returns immediately
-/// on any `passthrough` call (e.g. `git`, `memory store`, `delegate`).
+enum HopAction {
+    Finish,
+    Continue,
+}
+
+/// Shared single-hop classifier and executor used by both live SSE streaming
+/// and non-streaming JSON hybrid loops. Returns [`HopAction::Continue`] after
+/// mutating `body["messages"]` with in-runtime tool results, or [`HopAction::Finish`]
+/// when the turn is complete or must pass through to the client.
+#[allow(clippy::too_many_arguments)]
+fn classify_and_execute_hop(
+    http: &Client,
+    conn: &Config,
+    bank: &NativeToolsBank,
+    dialect: ModelToolDialect,
+    guard: &mut HybridLoopGuard,
+    resp_json: &Value,
+    body: &mut Value,
+    state: Option<&BridgeState>,
+    project: Option<&str>,
+    workspace: Option<&str>,
+    cwd: Option<&str>,
+) -> HopAction {
+    let raw_tool_calls = resp_json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|t| t.as_array())
+        .filter(|a| !a.is_empty())
+        .cloned();
+
+    let calls = extract_cli_calls_from_completion(resp_json);
+    if calls.is_empty() {
+        return HopAction::Finish;
+    }
+
+    // Never swallow a mixed structured batch that also includes a client tool (e.g. Bash/Read).
+    if let Some(ref raw_tcs) = raw_tool_calls
+        && raw_tcs.len() != calls.len()
+    {
+        if let Some(s) = state {
+            s.telemetry.passthrough_returns.fetch_add(1, Ordering::Relaxed);
+        }
+        return HopAction::Finish;
+    }
+
+    // If any call is unknown or client-passthrough (e.g. git, delegate),
+    // return immediately to Aimee / the caller without executing in-runtime.
+    let mut specs = Vec::with_capacity(calls.len());
+    for call in &calls {
+        match bank.lookup(&call.command) {
+            Some(spec) if is_runtime_executable(spec) => specs.push(spec),
+            _ => {
+                if let Some(s) = state {
+                    s.telemetry.passthrough_returns.fetch_add(1, Ordering::Relaxed);
+                }
+                return HopAction::Finish;
+            }
+        }
+    }
+
+    let assistant_raw = resp_json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let assistant_clean = if bank.loop_policy.prune_completed_think {
+        strip_completed_think(assistant_raw)
+    } else {
+        assistant_raw.to_string()
+    };
+
+    let mut observations = Vec::with_capacity(calls.len());
+    let mut raw_obs_strings: Vec<String> = Vec::with_capacity(calls.len());
+    match guard.begin_hop() {
+        Err(redirect) => {
+            let obs_str = serde_json::to_string(&json!({"redirect": redirect}))
+                .unwrap_or_else(|_| "{}".into());
+            for _ in &calls {
+                raw_obs_strings.push(obs_str.clone());
+            }
+            observations.push(dialect.wrap_tool_response(&obs_str));
+        }
+        Ok(()) => {
+            if let Some(s) = state {
+                s.telemetry.runtime_read_hops.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut exec_indices = Vec::new();
+            let mut exec_batch = Vec::new();
+            let mut slot_obs: Vec<Option<Value>> = vec![None; calls.len()];
+
+            for (idx, (call, spec)) in calls.iter().zip(specs.iter()).enumerate() {
+                match guard.check_dedup(call) {
+                    Ok(()) => {
+                        exec_indices.push(idx);
+                        exec_batch.push((call, *spec));
+                    }
+                    Err(redirect) => {
+                        if let Some(s) = state {
+                            s.telemetry.dedup_intercepts.fetch_add(1, Ordering::Relaxed);
+                        }
+                        slot_obs[idx] = Some(json!({"redirect": redirect}));
+                    }
+                }
+            }
+
+            if !exec_batch.is_empty() {
+                let batch_results = execute_runtime_batch(
+                    http,
+                    conn,
+                    &exec_batch,
+                    bank.loop_policy.max_result_tokens,
+                    state.map(|s| s.read_cache.as_ref()),
+                    state.map(|s| s.telemetry.as_ref()),
+                    project,
+                    workspace,
+                    cwd,
+                );
+                for (idx, val) in exec_indices.into_iter().zip(batch_results) {
+                    slot_obs[idx] = Some(val);
+                }
+            }
+
+            for obs in slot_obs.into_iter().flatten() {
+                let obs_str = serde_json::to_string(&obs).unwrap_or_else(|_| "{}".into());
+                raw_obs_strings.push(obs_str.clone());
+                observations.push(dialect.wrap_tool_response(&obs_str));
+            }
+        }
+    }
+
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return HopAction::Finish;
+    };
+    if let Some(raw_tcs) = raw_tool_calls {
+        let mut asst = json!({
+            "role": "assistant",
+            "tool_calls": raw_tcs,
+        });
+        if !assistant_clean.trim().is_empty() {
+            asst["content"] = Value::String(assistant_clean);
+        }
+        messages.push(asst);
+        for (call, obs_str) in calls.iter().zip(raw_obs_strings.iter()) {
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": obs_str,
+            }));
+        }
+    } else {
+        let content_for_history = if assistant_clean.trim().is_empty() {
+            "...".to_string()
+        } else {
+            assistant_clean
+        };
+        messages.push(json!({"role": "assistant", "content": content_for_history}));
+        messages.push(json!({"role": "user", "content": observations.join("\n")}));
+    }
+    HopAction::Continue
+}
+
+/// Bounded hybrid CLI loop supporting both `stream: false` and true live
+/// incremental SSE `stream: true`: executes in-runtime calls concurrently
+/// (fan-out, batch = 1 hop) via enrolled Aimee endpoints with short-TTL caching,
+/// prunes completed thinking blocks, enforces dedup + `max_hops`, and streams
+/// safe tokens live while holding back raw tool-call triggers and structured
+/// `tool_calls` until classified.
 #[allow(clippy::too_many_arguments)]
 fn run_hybrid_cli_loop(
     req: tiny_http::Request,
@@ -648,24 +1237,150 @@ fn run_hybrid_cli_loop(
     conn: &Config,
     upstream_url: &str,
     model: &str,
-    bank: &NativeToolsBank,
+    bank: NativeToolsBank,
     mut body: Value,
     as_sse: bool,
-    read_cache: Option<&ReadResultCache>,
-    telemetry: Option<&NativeToolsTelemetry>,
-    project: Option<&str>,
-    workspace: Option<&str>,
-    cwd: Option<&str>,
+    state: Option<Arc<BridgeState>>,
+    project: Option<String>,
+    workspace: Option<String>,
+    cwd: Option<String>,
 ) -> Result<()> {
-    if let Some(t) = telemetry {
-        t.turns_total.fetch_add(1, Ordering::Relaxed);
+    if let Some(ref s) = state {
+        s.telemetry.turns_total.fetch_add(1, Ordering::Relaxed);
     }
-    if as_sse
-        && let Some(obj) = body.as_object_mut() {
-            obj.insert("stream".into(), Value::Bool(false));
-        }
     let mut guard = HybridLoopGuard::from_policy(&bank.loop_policy);
     let dialect = detect_dialect(model);
+
+    if as_sse {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let first_payload = serde_json::to_vec(&body)?;
+        let first = post_json_cancellable(
+            http,
+            upstream_url,
+            &first_payload,
+            cancel.clone(),
+            UPSTREAM_HTTP_TIMEOUT,
+        )?;
+        let status = first.status;
+        let is_event_stream = first.is_event_stream();
+        if status != 200 {
+            let bytes = first.read_all_bytes()?;
+            return respond_completion_or_sse(req, status, bytes, None, false);
+        }
+        if is_event_stream {
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            let http = http.clone();
+            let conn = conn.clone();
+            let upstream_url = upstream_url.to_string();
+            let model = model.to_string();
+            let cancel_bg = cancel.clone();
+            std::thread::spawn(move || {
+                let mut current = first.body;
+                let mut emitted_role = false;
+                loop {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let outcome = match consume_sse_hop(current, &model, &tx, &mut emitted_role) {
+                        Ok(o) => o,
+                        Err(_) => {
+                            if !cancel_bg.load(Ordering::Acquire) {
+                                send_sse_done(&tx);
+                            }
+                            return;
+                        }
+                    };
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match classify_and_execute_hop(
+                        &http,
+                        &conn,
+                        &bank,
+                        dialect,
+                        &mut guard,
+                        &outcome.completion,
+                        &mut body,
+                        state.as_deref(),
+                        project.as_deref(),
+                        workspace.as_deref(),
+                        cwd.as_deref(),
+                    ) {
+                        HopAction::Finish => {
+                            if !cancel_bg.load(Ordering::Acquire) {
+                                finish_sse_stream(&tx, &outcome, &mut emitted_role);
+                            }
+                            return;
+                        }
+                        HopAction::Continue => {
+                            if cancel_bg.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let Ok(payload) = serde_json::to_vec(&body) else {
+                                send_sse_done(&tx);
+                                return;
+                            };
+                            match post_json_cancellable(
+                                &http,
+                                &upstream_url,
+                                &payload,
+                                cancel_bg.clone(),
+                                UPSTREAM_HTTP_TIMEOUT,
+                            ) {
+                                Ok(resp) if (200..300).contains(&resp.status) => {
+                                    current = resp.body;
+                                }
+                                _ => {
+                                    if !cancel_bg.load(Ordering::Acquire) {
+                                        send_sse_done(&tx);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let header =
+                Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
+            let response = Response::new(
+                StatusCode(200),
+                vec![header],
+                ChannelReader::with_keepalive(rx, SSE_KEEPALIVE_INTERVAL, cancel),
+                None,
+                None,
+            );
+            req.respond(response)?;
+            return Ok(());
+        }
+        // Fallback when upstream ignores `stream: true` and replies with JSON.
+        let bytes = first.read_all_bytes()?;
+        let resp_json: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return respond_completion_or_sse(req, status, bytes, None, true),
+        };
+        if matches!(
+            classify_and_execute_hop(
+                http,
+                conn,
+                &bank,
+                dialect,
+                &mut guard,
+                &resp_json,
+                &mut body,
+                state.as_deref(),
+                project.as_deref(),
+                workspace.as_deref(),
+                cwd.as_deref(),
+            ),
+            HopAction::Finish
+        ) {
+            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), true);
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("stream".into(), Value::Bool(false));
+        }
+    }
 
     loop {
         let upstream = http
@@ -685,156 +1400,22 @@ fn run_hybrid_cli_loop(
             Err(_) => return respond_completion_or_sse(req, status, bytes, None, as_sse),
         };
 
-        let raw_tool_calls = resp_json
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("tool_calls"))
-            .and_then(|t| t.as_array())
-            .filter(|a| !a.is_empty())
-            .cloned();
-
-        let calls = extract_cli_calls_from_completion(&resp_json);
-        if calls.is_empty() {
-            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
-        }
-
-        // Never swallow a mixed structured batch that also includes a client tool (e.g. Bash/Read).
-        if let Some(ref raw_tcs) = raw_tool_calls
-            && raw_tcs.len() != calls.len()
-        {
-            if let Some(t) = telemetry {
-                t.passthrough_returns.fetch_add(1, Ordering::Relaxed);
-            }
-            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
-        }
-
-        // If any call is unknown or client-passthrough (e.g. git, delegate),
-        // return immediately to Aimee / the caller without executing in-runtime.
-        let mut specs = Vec::with_capacity(calls.len());
-        let mut all_runtime_exec = true;
-        for call in &calls {
-            match bank.lookup(&call.command) {
-                Some(spec) if is_runtime_executable(spec) => specs.push(spec),
-                _ => {
-                    all_runtime_exec = false;
-                    break;
-                }
-            }
-        }
-        if !all_runtime_exec {
-            if let Some(t) = telemetry {
-                t.passthrough_returns.fetch_add(1, Ordering::Relaxed);
-            }
-            return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
-        }
-
-        let assistant_raw = resp_json
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let assistant_clean = if bank.loop_policy.prune_completed_think {
-            strip_completed_think(assistant_raw)
-        } else {
-            assistant_raw.to_string()
-        };
-
-        let mut observations = Vec::with_capacity(calls.len());
-        let mut raw_obs_strings: Vec<String> = Vec::with_capacity(calls.len());
-        match guard.begin_hop() {
-            Err(redirect) => {
-                let obs_str = serde_json::to_string(&json!({"redirect": redirect}))
-                    .unwrap_or_else(|_| "{}".into());
-                for _ in &calls {
-                    raw_obs_strings.push(obs_str.clone());
-                }
-                let wrapped = match dialect {
-                    ModelToolDialect::Gemma4 => format!("<|tool_response>{obs_str}<tool_response|>"),
-                    _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
-                };
-                observations.push(wrapped);
-            }
-            Ok(()) => {
-                if let Some(t) = telemetry {
-                    t.runtime_read_hops.fetch_add(1, Ordering::Relaxed);
-                }
-                let mut exec_indices = Vec::new();
-                let mut exec_batch = Vec::new();
-                let mut slot_obs: Vec<Option<Value>> = vec![None; calls.len()];
-
-                for (idx, (call, spec)) in calls.iter().zip(specs.iter()).enumerate() {
-                    match guard.check_dedup(call) {
-                        Ok(()) => {
-                            exec_indices.push(idx);
-                            exec_batch.push((call, *spec));
-                        }
-                        Err(redirect) => {
-                            if let Some(t) = telemetry {
-                                t.dedup_intercepts.fetch_add(1, Ordering::Relaxed);
-                            }
-                            slot_obs[idx] = Some(json!({"redirect": redirect}));
-                        }
-                    }
-                }
-
-                if !exec_batch.is_empty() {
-                    let batch_results = execute_runtime_batch(
-                        http,
-                        conn,
-                        &exec_batch,
-                        bank.loop_policy.max_result_tokens,
-                        read_cache,
-                        telemetry,
-                        project,
-                        workspace,
-                        cwd,
-                    );
-                    for (idx, val) in exec_indices.into_iter().zip(batch_results) {
-                        slot_obs[idx] = Some(val);
-                    }
-                }
-
-                for obs in slot_obs.into_iter().flatten() {
-                    let obs_str = serde_json::to_string(&obs).unwrap_or_else(|_| "{}".into());
-                    raw_obs_strings.push(obs_str.clone());
-                    let wrapped = match dialect {
-                        ModelToolDialect::Gemma4 => {
-                            format!("<|tool_response>{obs_str}<tool_response|>")
-                        }
-                        _ => format!("<tool_response>\n{obs_str}\n</tool_response>"),
-                    };
-                    observations.push(wrapped);
-                }
-            }
-        }
-
-        if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-            if let Some(raw_tcs) = raw_tool_calls {
-                let mut asst = json!({
-                    "role": "assistant",
-                    "tool_calls": raw_tcs,
-                });
-                if !assistant_clean.trim().is_empty() {
-                    asst["content"] = Value::String(assistant_clean);
-                }
-                messages.push(asst);
-                for (call, obs_str) in calls.iter().zip(raw_obs_strings.iter()) {
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": obs_str,
-                    }));
-                }
-            } else {
-                messages.push(json!({"role": "assistant", "content": assistant_clean}));
-                messages.push(json!({"role": "user", "content": observations.join("\n")}));
-            }
-        } else {
+        if matches!(
+            classify_and_execute_hop(
+                http,
+                conn,
+                &bank,
+                dialect,
+                &mut guard,
+                &resp_json,
+                &mut body,
+                state.as_deref(),
+                project.as_deref(),
+                workspace.as_deref(),
+                cwd.as_deref(),
+            ),
+            HopAction::Finish
+        ) {
             return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
     }
@@ -898,6 +1479,57 @@ fn strip_volatile_system_headers(body: &mut Value) {
             _ => true,
         }
     });
+}
+
+/// Ensure every `"role": "assistant"` message in `body["messages"]` carries
+/// either non-empty `content` or at least one `tool_calls` entry. Strict Jinja
+/// chat templates (such as Mistral Tekken v15 / NemoChonk) raise HTTP 400
+/// (`Assistant message must have content or tool calls.`) on reasoning-only or
+/// cancelled assistant turns whose `content` is null/empty and `tool_calls` is
+/// absent or empty. Preserving the turn with a minimal placeholder avoids
+/// breaking strict user/assistant role alternation.
+fn sanitize_empty_assistant_messages(body: &mut Value) {
+    let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in msgs.iter_mut() {
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        if obj.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let has_tool_calls = obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if has_tool_calls {
+            continue;
+        }
+        if obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.is_empty())
+        {
+            obj.remove("tool_calls");
+        }
+        let has_content = match obj.get("content") {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(parts)) => parts.iter().any(|part| {
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                } else {
+                    true
+                }
+            }),
+            _ => false,
+        };
+        if !has_content {
+            obj.insert("content".into(), Value::String("...".to_string()));
+        }
+    }
 }
 
 fn log_prefix_fingerprint(body: &Value) {
@@ -1134,5 +1766,367 @@ mod tests {
         assert_eq!(msgs[0]["content"], "You are an engineer.");
         assert_eq!(msgs[1]["role"], "user");
         assert_eq!(msgs[1]["content"], "x-anthropic-billing-header: keep user text");
+    }
+
+    #[test]
+    fn static_cache_serves_fresh_tools_and_clears_on_denial() {
+        use crate::native_tools::{LoopPolicy, NativeToolCommand};
+        let cache = StaticBankFallbackCache::default();
+        cache.remember_slot0(Some("eng"), None, "Persona instructions");
+        let bank = NativeToolsBank {
+            schema: 1,
+            surface: "cli".into(),
+            profile: "agent".into(),
+            generation: 1,
+            digest: format!("sha256:{}", "a".repeat(64)),
+            budget_tokens: 768,
+            token_estimate: 100,
+            truncated: false,
+            commands: vec![NativeToolCommand {
+                cmd: "aimee index find".into(),
+                group: "index".into(),
+                verb: "find".into(),
+                method: "index.find".into(),
+                usage: None,
+                summary: "Find symbol".into(),
+                tier: "agent".into(),
+                execution: "runtime_read".into(),
+            }],
+            loop_policy: LoopPolicy::default(),
+            exemplars: Vec::new(),
+            grammar_ebnf: None,
+        };
+        cache.remember_tools(&bank);
+        assert_eq!(
+            cache.get_slot0(Some("eng"), None).as_deref(),
+            Some("Persona instructions")
+        );
+        assert_eq!(cache.get_fresh_tools().as_ref(), Some(&bank));
+        assert_eq!(cache.get_fallback_tools().as_ref(), Some(&bank));
+
+        cache.clear();
+        assert!(cache.get_slot0(Some("eng"), None).is_none());
+        assert!(cache.get_fresh_tools().is_none());
+        assert!(cache.get_fallback_tools().is_none());
+    }
+
+    #[test]
+    fn live_sse_hybrid_loop_streams_multi_hop_and_passthrough_without_leaking_raw_tools() {
+        use crate::native_tools::{LoopPolicy, NativeToolCommand};
+        use std::sync::atomic::AtomicUsize;
+
+        let bank = NativeToolsBank {
+            schema: 1,
+            surface: "cli".into(),
+            profile: "agent".into(),
+            generation: 1,
+            digest: format!("sha256:{}", "b".repeat(64)),
+            budget_tokens: 768,
+            token_estimate: 100,
+            truncated: false,
+            commands: vec![NativeToolCommand {
+                cmd: "aimee index find".into(),
+                group: "index".into(),
+                verb: "find".into(),
+                method: "index.find".into(),
+                usage: None,
+                summary: "Find symbol".into(),
+                tier: "agent".into(),
+                execution: "runtime_read".into(),
+            }],
+            loop_policy: LoopPolicy::default(),
+            exemplars: Vec::new(),
+            grammar_ebnf: None,
+        };
+
+        // Mock upstream that streams SSE across 2 hops for Turn 1 (raw runtime_read
+        // tool call -> redirect/error -> final answer) and 1 hop for Turn 2 (Bash passthrough).
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}/v1/chat/completions", upstream.server_addr().to_ip().unwrap());
+        let saw_stream_true = Arc::new(AtomicUsize::new(0));
+        let saw_bg = saw_stream_true.clone();
+        std::thread::spawn(move || {
+            for (idx, mut req) in upstream.incoming_requests().take(3).enumerate() {
+                let mut raw = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut raw);
+                let body: Value = serde_json::from_slice(&raw).unwrap();
+                if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                    saw_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                let sse_header =
+                    Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
+                let payload = match idx {
+                    // Turn 1, Hop 1: reasoning + split raw Qwen tool call (must be intercepted, not leaked!)
+                    0 => concat!(
+                        "data: {\"id\":\"t1\",\"model\":\"qwen4-35b-a3b\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"thinking...\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t1\",\"model\":\"qwen4-35b-a3b\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<tool\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t1\",\"model\":\"qwen4-35b-a3b\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"_call><function=aimee_cli><parameter=command>index find</parameter><parameter=args>[\\\"foo\\\"]</parameter></function></tool_call>\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    // Turn 1, Hop 2: final streamed answer
+                    1 => concat!(
+                        "data: {\"id\":\"t1\",\"model\":\"qwen4-35b-a3b\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final \"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"t1\",\"model\":\"qwen4-35b-a3b\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer!\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    // Turn 2: mixed structured client (`Bash`) + `aimee_cli` batch must pass through intact
+                    _ => concat!(
+                        "data: {\"id\":\"t2\",\"model\":\"qwen4-35b-a3b\",\"created\":2,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bash\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}},{\"index\":1,\"id\":\"call_cli\",\"type\":\"function\",\"function\":{\"name\":\"aimee_cli\",\"arguments\":\"{\\\"command\\\":\\\"index find\\\",\\\"args\\\":[\\\"bar\\\"]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                };
+                let _ = req.respond(Response::from_string(payload).with_header(sse_header));
+            }
+        });
+
+        let bridge = Server::http("127.0.0.1:0").unwrap();
+        let bridge_url = format!("http://{}", bridge.server_addr().to_ip().unwrap());
+        let http_bg = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let conn = Config {
+            schema: 1,
+            endpoint: "https://127.0.0.1:1".into(),
+            token_file: PathBuf::from("/nonexistent-token"),
+            memory_root: PathBuf::from("/tmp"),
+            ca_file: None,
+            client_identity: None,
+            connect_address: None,
+            thinclient_home: None,
+        };
+        let state = Arc::new(BridgeState::new());
+        let state_bg = state.clone();
+        let bank_bg = bank.clone();
+        let upstream_bg = upstream_url.clone();
+        std::thread::spawn(move || {
+            for req in bridge.incoming_requests().take(2) {
+                let body = json!({
+                    "model": "qwen4-35b-a3b",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "find foo"}]
+                });
+                let _ = run_hybrid_cli_loop(
+                    req,
+                    &http_bg,
+                    &conn,
+                    &upstream_bg,
+                    "qwen4-35b-a3b",
+                    bank_bg.clone(),
+                    body,
+                    true,
+                    Some(state_bg.clone()),
+                    None,
+                    None,
+                    None,
+                );
+            }
+        });
+
+        let client = Client::new();
+        // Turn 1: live SSE streams reasoning + final answer across 2 hops without leaking <tool_call>.
+        let resp1 = client.post(format!("{bridge_url}/v1/chat/completions")).send().unwrap();
+        assert_eq!(resp1.status().as_u16(), 200);
+        assert!(
+            resp1
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("text/event-stream")
+        );
+        let text1 = resp1.text().unwrap();
+        assert!(text1.contains("\"reasoning_content\":\"thinking...\""));
+        assert!(text1.contains("\"content\":\"Final \""));
+        assert!(text1.contains("\"content\":\"answer!\""));
+        assert!(text1.contains("data: [DONE]"));
+        assert!(!text1.contains("<tool_call>"));
+        assert!(!text1.contains("<function=aimee_cli>"));
+
+        // Turn 2: mixed `Bash` + `aimee_cli` batch passes through intact on the SSE stream.
+        let resp2 = client.post(format!("{bridge_url}/v1/chat/completions")).send().unwrap();
+        assert_eq!(resp2.status().as_u16(), 200);
+        let text2 = resp2.text().unwrap();
+        assert!(text2.contains("\"name\":\"Bash\""));
+        assert!(text2.contains("\"name\":\"aimee_cli\""));
+        assert!(text2.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(text2.contains("data: [DONE]"));
+
+        // Every upstream hop kept `stream: true`!
+        assert_eq!(saw_stream_true.load(Ordering::SeqCst), 3);
+        assert_eq!(state.telemetry.runtime_read_hops.load(Ordering::Relaxed), 1);
+        assert_eq!(state.telemetry.passthrough_returns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sanitize_empty_assistant_messages_repairs_empty_turns_and_preserves_valid_ones() {
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null},
+                {"role": "user", "content": "next"},
+                {"role": "assistant", "content": "", "tool_calls": [], "reasoning_content": "thought"},
+                {"role": "user", "content": "third"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "assistant", "content": "real answer"},
+                {"role": "user", "content": "fourth"},
+                {"role": "assistant", "content": [{"type": "text", "text": "   "}]}
+            ]
+        });
+        sanitize_empty_assistant_messages(&mut body);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["content"], "...");
+        assert_eq!(msgs[3]["content"], "...");
+        assert_eq!(msgs[3]["reasoning_content"], "thought");
+        assert!(msgs[3].get("tool_calls").is_none());
+        assert!(msgs[5]["content"].is_null());
+        assert_eq!(msgs[5]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[7]["content"], "real answer");
+        assert_eq!(msgs[9]["content"], "...");
+    }
+
+    #[test]
+    fn models_endpoint_subtracts_native_bank_reserve_from_max_model_len() {
+        let policy = MemoryPolicy::new("all", 2048)
+            .unwrap()
+            .with_native_tools(true, 16384)
+            .unwrap();
+        let state = BridgeState::new();
+        let raw = serde_json::to_vec(&json!({
+            "object": "list",
+            "data": [
+                {"id": "nemochonk-nano-95b", "max_model_len": 262144},
+                {"id": "tiny-test", "max_model_len": 8192}
+            ]
+        }))
+        .unwrap();
+        let adjusted = adjust_models_payload(&raw, &policy, Some(&state)).unwrap();
+        let v: Value = serde_json::from_slice(&adjusted).unwrap();
+        assert_eq!(v["data"][0]["max_model_len"], 245760);
+        // Small models (<= 2 * reserve) are left untouched to avoid underflow.
+        assert_eq!(v["data"][1]["max_model_len"], 8192);
+        // Raw max_model_len is cached for headroom enforcement.
+        assert_eq!(state.cached_model_max_len("nemochonk-nano-95b"), Some(262144));
+    }
+
+    #[test]
+    fn context_headroom_guard_rejects_dead_zone_and_allows_healthy_turns() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", upstream.server_addr().to_ip().unwrap());
+        let tokenize_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = tokenize_hits.clone();
+
+        std::thread::spawn(move || {
+            for mut req in upstream.incoming_requests().take(3) {
+                let mut raw = Vec::new();
+                req.as_reader().read_to_end(&mut raw).unwrap();
+                let hit = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let count = match hit {
+                    0 => 259950,
+                    1 => 252242,
+                    _ => 200000,
+                };
+                let resp = serde_json::to_vec(&json!({
+                    "count": count,
+                    "max_model_len": 262144,
+                    "tokens": []
+                }))
+                .unwrap();
+                let h = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                req.respond(Response::from_data(resp).with_header(h)).unwrap();
+            }
+        });
+
+        let http = Client::new();
+        let state = BridgeState::new();
+        state.remember_model_max_len("nemochonk-nano-95b", 262144);
+
+        // Normal short turn: fast path skips /tokenize completely.
+        let short_body = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 32768,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(
+            check_context_headroom(
+                &http,
+                &base,
+                "nemochonk-nano-95b",
+                &short_body,
+                128,
+                1976,
+                false,
+                Some(&state)
+            )
+            .is_ok()
+        );
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 0);
+
+        // Dead-zone turn (259950 + 1976 = 261926 -> only 218 tokens left < 4096):
+        // triggers /tokenize (both via clamped max_tokens=2194 and large raw_bytes)
+        // and rejects with OpenAI-standard maximum context length message.
+        let dead_zone_body = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 2194,
+            "messages": [{"role": "user", "content": "huge session"}]
+        });
+        let err = check_context_headroom(
+            &http,
+            &base,
+            "nemochonk-nano-95b",
+            &dead_zone_body,
+            500_000,
+            1976,
+            false,
+            Some(&state),
+        )
+        .unwrap_err();
+        assert!(err.contains("maximum context length is 262144 tokens"));
+        assert!(err.contains("261926 tokens"));
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 1);
+
+        // Compaction squeeze (252242 + 1976 = 254218 -> 7926 left < requested 9902):
+        // rejected with 400 context_length_exceeded so OpenCode's compaction loop
+        // shrinks the history and retries instead of failing with finish=length.
+        let squeezed_compaction = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 9902,
+            "messages": [{"role": "user", "content": "summarize session"}]
+        });
+        let err2 = check_context_headroom(
+            &http,
+            &base,
+            "nemochonk-nano-95b",
+            &squeezed_compaction,
+            500_000,
+            1976,
+            false,
+            Some(&state),
+        )
+        .unwrap_err();
+        assert!(err2.contains("maximum context length is 262144 tokens"));
+        assert!(err2.contains("minimum required is 9902"));
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 2);
+
+        // Large-byte turn that actually fits comfortably (200000 + 1976 = 201976 -> 60168 left):
+        // allowed cleanly.
+        let healthy_large_body = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 32768,
+            "messages": [{"role": "user", "content": "large but ok"}]
+        });
+        assert!(
+            check_context_headroom(
+                &http,
+                &base,
+                "nemochonk-nano-95b",
+                &healthy_large_body,
+                500_000,
+                1976,
+                false,
+                Some(&state),
+            )
+            .is_ok()
+        );
+        assert_eq!(tokenize_hits.load(Ordering::SeqCst), 3);
     }
 }

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import zipfile
 
-from model_plugin_layout import MODELS
+from model_plugin_layout import MODELS, MODEL_SPECS
 
 
 def audit(root, models=tuple(MODELS)):
@@ -33,7 +33,7 @@ def audit(root, models=tuple(MODELS)):
             shared=[value for value in metadata.get_all('Requires-Dist',[]) if value.startswith('aimee-native-runtime==')]
             shared_requirements.extend(shared)
             assert metadata['Name'].replace('-','_')==package
-            if model.startswith('gemma'):
+            if MODEL_SPECS[model].get('gguf_extra'):
                 assert metadata.get_all('Provides-Extra')==['gguf'], 'pip cannot see the GGUF extra'
                 assert 'vllm-gguf-plugin==0.0.5+triton; extra == "gguf"' in metadata.get_all('Requires-Dist'), 'GGUF dependency missing from metadata headers'
             assert all(n.startswith((package+'/',package+'-')) for n in names)

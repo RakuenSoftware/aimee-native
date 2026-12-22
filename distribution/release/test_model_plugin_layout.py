@@ -77,6 +77,20 @@ else:
         self.assertIn('class RadianceEngine(BridgeEngineClient):', engines_src)
         self.assertIn("subcommands = ('serve-radiance',)", engines_src)
 
+    def test_release_layout_and_vllm_engines_share_models_manifest(self):
+        from model_plugin_layout import MODELS, MODEL_SPECS, MODELS_MANIFEST
+        sys.path.insert(0, str(ORIGIN.parent))
+        try:
+            from aimee_vllm.engines import MODEL_CATALOG, SUPPORTED_MODELS
+        finally:
+            sys.path.pop(0)
+        raw = json.loads(MODELS_MANIFEST.read_text())['models']
+        self.assertEqual(len(MODEL_CATALOG), len(raw))
+        self.assertEqual(set(MODELS), set(SUPPORTED_MODELS))
+        for model_id, package in MODELS.items():
+            self.assertEqual(SUPPORTED_MODELS[model_id], (package, package + '_adapter'))
+            self.assertTrue(MODEL_SPECS[model_id]['vllm_adapter'])
+
 
 if __name__ == '__main__':
     unittest.main()

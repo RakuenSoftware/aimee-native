@@ -9,16 +9,17 @@
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
     InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs, attach_ephemeral_slot2_tail,
-    compute_static_bank_identity, extract_task_hint as shared_extract_task_hint,
-    format_memory_text as shared_format_memory_text, format_static_bank_text,
+    compute_static_bank_identity, format_static_bank_text, model_pins_qsa,
 };
-pub use super::{SUPPORTED_MODELS, compute_bank_identity};
+pub use super::{SUPPORTED_MODELS, compute_bank_identity, extract_task_hint, format_memory_text};
 use crate::Config;
 use crate::primitive::Primitive;
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct RadianceServeOptions {
@@ -45,13 +46,13 @@ impl RadianceEngine {
     pub fn from_args(args: RadianceArgs, fallback_model: Option<String>) -> Self {
         Self {
             options: RadianceServeOptions {
-                listen: args.listen,
+                listen: args.common.listen,
                 radiance_url: args.radiance_url,
-                default_model: args.model.or(fallback_model),
-                limit_tokens: args.limit_tokens,
-                store: args.store,
-                native_tools: args.native_tools,
-                native_budget_tokens: args.native_budget_tokens,
+                default_model: args.common.model.or(fallback_model),
+                limit_tokens: args.common.limit_tokens,
+                store: args.common.store,
+                native_tools: args.common.native_tools,
+                native_budget_tokens: args.common.native_budget_tokens,
             },
         }
     }
@@ -85,19 +86,20 @@ impl InferenceEngine for RadianceEngine {
     }
 }
 
-pub fn format_memory_text(primitive: &Primitive) -> String {
-    shared_format_memory_text(primitive)
-}
-
-pub fn extract_task_hint(body: &Value) -> Option<String> {
-    shared_extract_task_hint(body)
-}
-
 /// Maximum number of warm native banks retained concurrently per model before
 /// evicting the least-recently-used bank.
 pub const MAX_WARM_BANKS_PER_MODEL: usize = 8;
 
-pub struct BankState(ModelBankLru);
+/// How long a warm Radiance bank stays trusted without an extra
+/// `GET /v1/native/banks` liveness probe on every turn.
+pub const WARM_BANK_VERIFY_TTL: Duration = Duration::from_secs(15);
+
+pub struct BankState {
+    lru: ModelBankLru,
+    verified_at: HashMap<(String, String), Instant>,
+    bank_tokens: HashMap<(String, String), u64>,
+    verify_ttl: Duration,
+}
 
 impl Default for BankState {
     fn default() -> Self {
@@ -107,52 +109,110 @@ impl Default for BankState {
 
 impl BankState {
     pub fn with_capacity(max_warm_per_model: usize) -> Self {
-        Self(ModelBankLru::with_capacity(max_warm_per_model))
+        Self::with_capacity_and_ttl(max_warm_per_model, WARM_BANK_VERIFY_TTL)
+    }
+
+    pub fn with_capacity_and_ttl(max_warm_per_model: usize, verify_ttl: Duration) -> Self {
+        Self {
+            lru: ModelBankLru::with_capacity(max_warm_per_model),
+            verified_at: HashMap::new(),
+            bank_tokens: HashMap::new(),
+            verify_ttl,
+        }
     }
 
     fn contains(&self, model: &str, bank_id: &str) -> bool {
-        self.0.contains(model, bank_id)
+        self.lru.contains(model, bank_id)
+    }
+
+    fn recently_verified(&self, model: &str, bank_id: &str) -> bool {
+        if self.verify_ttl.is_zero() {
+            return false;
+        }
+        self.verified_at
+            .get(&(model.to_string(), bank_id.to_string()))
+            .is_some_and(|ts| ts.elapsed() <= self.verify_ttl)
     }
 
     fn touch(&mut self, model: &str, bank_id: &str) {
-        self.0.touch(model, bank_id);
+        self.lru.touch(model, bank_id);
+        self.verified_at
+            .insert((model.to_string(), bank_id.to_string()), Instant::now());
+    }
+
+    fn set_tokens(&mut self, model: &str, bank_id: &str, tokens: u64) {
+        if tokens > 0 {
+            self.bank_tokens
+                .insert((model.to_string(), bank_id.to_string()), tokens);
+        }
+    }
+
+    fn tokens(&self, model: &str, bank_id: &str) -> u64 {
+        self.bank_tokens
+            .get(&(model.to_string(), bank_id.to_string()))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn remove(&mut self, model: &str, bank_id: &str) {
-        self.0.remove(model, bank_id);
+        self.lru.remove(model, bank_id);
+        self.verified_at
+            .remove(&(model.to_string(), bank_id.to_string()));
+        self.bank_tokens
+            .remove(&(model.to_string(), bank_id.to_string()));
     }
 
-    fn record_and_evict(&mut self, model: &str, bank_id: String) -> Vec<String> {
-        self.0.record_and_evict(model, bank_id)
+    fn record_and_evict(&mut self, model: &str, bank_id: String, tokens: u64) -> Vec<String> {
+        self.verified_at
+            .insert((model.to_string(), bank_id.clone()), Instant::now());
+        if tokens > 0 {
+            self.bank_tokens
+                .insert((model.to_string(), bank_id.clone()), tokens);
+        }
+        let evicted = self.lru.record_and_evict(model, bank_id);
+        for old_id in &evicted {
+            self.verified_at.remove(&(model.to_string(), old_id.clone()));
+            self.bank_tokens.remove(&(model.to_string(), old_id.clone()));
+        }
+        evicted
     }
 }
 
-/// Ensure Radiance has `bank_id` prepared for `model`, retaining up to
-/// `max_warm_per_model` warm banks in LRU order before evicting the oldest bank.
-pub fn sync_bank_with_radiance(
+struct BankPrepareSpec<'a> {
+    bank_id: String,
+    revision: String,
+    text: String,
+    log_label: &'a str,
+}
+
+fn ensure_bank_prepared(
     http: &Client,
     radiance_url: &str,
     state: &Mutex<BankState>,
     model: &str,
-    primitive: &Primitive,
-) -> Result<Option<String>> {
+    spec: BankPrepareSpec<'_>,
+) -> Result<String> {
+    let BankPrepareSpec {
+        bank_id,
+        revision,
+        text,
+        log_label,
+    } = spec;
     let base = radiance_url.trim_end_matches('/');
-    let has_instructions = primitive
-        .instructions
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_tool_bank = primitive
-        .tool_bank
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if primitive.records.is_empty() && !has_instructions && !has_tool_bank {
-        return Ok(None);
+    let (already_warm, fresh) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let warm = guard.contains(model, &bank_id);
+        let fresh = warm && guard.recently_verified(model, &bank_id);
+        if fresh {
+            guard.lru.touch(model, &bank_id);
+        }
+        (warm, fresh)
+    };
+    if fresh {
+        return Ok(bank_id);
     }
-
-    let (bank_id, revision) = compute_bank_identity(model, primitive);
-    let already_warm = state.lock().unwrap().contains(model, &bank_id);
     if already_warm {
-        let still_present = http
+        let probed = http
             .get(format!("{base}/v1/native/banks"))
             .query(&[("model", model)])
             .send()
@@ -163,21 +223,18 @@ pub fn sync_bank_with_radiance(
                     .as_array()?
                     .iter()
                     .find(|b| b.get("id").and_then(|id| id.as_str()) == Some(bank_id.as_str()))
-                    .map(|_| true)
-            })
-            .unwrap_or(false);
-        if still_present {
-            state.lock().unwrap().touch(model, &bank_id);
-            return Ok(Some(bank_id));
+                    .map(|b| b.get("n_tokens").and_then(Value::as_u64).unwrap_or(0))
+            });
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(toks) = probed {
+            guard.touch(model, &bank_id);
+            guard.set_tokens(model, &bank_id, toks);
+            return Ok(bank_id);
         }
-        state.lock().unwrap().remove(model, &bank_id);
+        guard.remove(model, &bank_id);
     }
 
-    // Prepare a single combined native bank (Slot 0 Persona + Slot 1 Native CLI
-    // Tool Bank + Slot 2 Memory/Prefetch) so Radiance serves all three slots in
-    // one KV bank without depending on unimplemented parent_bank_id chaining.
-    let text = format_memory_text(primitive);
-    let pin_qsa = model.to_ascii_lowercase().contains("qwen4");
+    let pin_qsa = model_pins_qsa(model);
     let bank_payload = json!({
         "model": model,
         "id": bank_id,
@@ -207,24 +264,60 @@ pub fn sync_bank_with_radiance(
         .and_then(|v| v.get("n_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let recorded_tokens = if n_tokens > 0 {
+        n_tokens
+    } else {
+        u64::from(crate::native_tools::estimate_tokens(&text))
+    };
     eprintln!(
-        "Aimee Native (Radiance): prepared bank {} (model={}, format={}, tokens={}, records={}, bytes={})",
-        bank_id,
-        model,
-        format,
-        n_tokens,
-        primitive.records.len(),
+        "Aimee Native (Radiance): prepared {log_label} {bank_id} (model={model}, format={format}, tokens={n_tokens}, bytes={})",
         text.len()
     );
 
-    let evicted = state.lock().unwrap().record_and_evict(model, bank_id.clone());
+    let evicted = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_and_evict(model, bank_id.clone(), recorded_tokens);
     for old_id in evicted {
         let _ = http
             .post(format!("{base}/v1/native/banks/delete"))
             .json(&json!({"model": model, "id": old_id}))
             .send();
     }
-    Ok(Some(bank_id))
+    Ok(bank_id)
+}
+
+/// Ensure Radiance has `bank_id` prepared for `model`, retaining up to
+/// `max_warm_per_model` warm banks in LRU order before evicting the oldest bank.
+pub fn sync_bank_with_radiance(
+    http: &Client,
+    radiance_url: &str,
+    state: &Mutex<BankState>,
+    model: &str,
+    primitive: &Primitive,
+) -> Result<Option<String>> {
+    if primitive.is_empty() {
+        return Ok(None);
+    }
+    let (bank_id, revision) = compute_bank_identity(model, primitive);
+    // Prepare a single combined native bank (Slot 0 Persona + Slot 1 Native CLI
+    // Tool Bank + Slot 2 Memory/Prefetch) so Radiance serves all three slots in
+    // one KV bank without depending on unimplemented parent_bank_id chaining.
+    let text = format_memory_text(primitive);
+    let label = format!("bank (records={})", primitive.records.len());
+    ensure_bank_prepared(
+        http,
+        radiance_url,
+        state,
+        model,
+        BankPrepareSpec {
+            bank_id,
+            revision,
+            text,
+            log_label: &label,
+        },
+    )
+    .map(Some)
 }
 
 /// Prepare/reuse ONLY the static Slot 0 + Slot 1 bank (`compute_static_bank_identity`)
@@ -244,77 +337,19 @@ pub fn sync_static_bank_with_radiance(
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let base = radiance_url.trim_end_matches('/');
-    let already_warm = state.lock().unwrap().contains(model, &bank_id);
-    if already_warm {
-        let still_present = http
-            .get(format!("{base}/v1/native/banks"))
-            .query(&[("model", model)])
-            .send()
-            .ok()
-            .and_then(|r| r.json::<Value>().ok())
-            .and_then(|v| {
-                v.get("banks")?
-                    .as_array()?
-                    .iter()
-                    .find(|b| b.get("id").and_then(|id| id.as_str()) == Some(bank_id.as_str()))
-                    .map(|_| true)
-            })
-            .unwrap_or(false);
-        if still_present {
-            state.lock().unwrap().touch(model, &bank_id);
-            return Ok(Some(bank_id));
-        }
-        state.lock().unwrap().remove(model, &bank_id);
-    }
-
-    let pin_qsa = model.to_ascii_lowercase().contains("qwen4");
-    let bank_payload = json!({
-        "model": model,
-        "id": bank_id,
-        "revision": revision,
-        "text": text,
-        "pin_qsa": pin_qsa,
-    });
-    let resp = http
-        .post(format!("{base}/v1/native/banks"))
-        .json(&bank_payload)
-        .send()
-        .context("failed to reach Radiance /v1/native/banks")?;
-    let status = resp.status();
-    ensure!(
-        status.is_success(),
-        "Radiance /v1/native/banks failed: HTTP {}",
-        status
-    );
-    let resp_json = resp.json::<Value>().ok();
-    let format = resp_json
-        .as_ref()
-        .and_then(|v| v.get("format"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let n_tokens = resp_json
-        .as_ref()
-        .and_then(|v| v.get("n_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    eprintln!(
-        "Aimee Native (Radiance): prepared static slot0+1 bank {} (model={}, format={}, tokens={}, bytes={})",
-        bank_id,
+    ensure_bank_prepared(
+        http,
+        radiance_url,
+        state,
         model,
-        format,
-        n_tokens,
-        text.len()
-    );
-
-    let evicted = state.lock().unwrap().record_and_evict(model, bank_id.clone());
-    for old_id in evicted {
-        let _ = http
-            .post(format!("{base}/v1/native/banks/delete"))
-            .json(&json!({"model": model, "id": old_id}))
-            .send();
-    }
-    Ok(Some(bank_id))
+        BankPrepareSpec {
+            bank_id,
+            revision,
+            text,
+            log_label: "static slot0+1 bank",
+        },
+    )
+    .map(Some)
 }
 
 struct RadianceBridgeBackend {
@@ -333,6 +368,16 @@ impl BridgeBackend for RadianceBridgeBackend {
 
     fn default_model(&self) -> Option<&str> {
         self.opts.default_model.as_deref()
+    }
+
+    fn attached_bank_tokens(&self, model: &str, body: &Value) -> u64 {
+        let Some(bank_id) = body.get("native_bank_id").and_then(Value::as_str) else {
+            return 0;
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tokens(model, bank_id)
     }
 
     fn prepare_and_attach(
@@ -456,6 +501,7 @@ mod tests {
         banks: Vec<String>,
         prepares: Vec<String>,
         deletes: Vec<String>,
+        list_gets: usize,
     }
 
     fn spawn_mock_radiance() -> (String, Arc<Mutex<MockRadianceState>>) {
@@ -469,9 +515,9 @@ mod tests {
                 let path = req.url().to_string();
                 let method = req.method().clone();
                 if method == Method::Get && path.starts_with("/v1/native/banks") {
-                    let list: Vec<Value> = state_bg
-                        .lock()
-                        .unwrap()
+                    let mut st = state_bg.lock().unwrap();
+                    st.list_gets += 1;
+                    let list: Vec<Value> = st
                         .banks
                         .iter()
                         .map(|id| json!({"id": id}))
@@ -801,5 +847,34 @@ mod tests {
         assert_eq!(prepares.len(), 2);
         assert_eq!(prepares[0], ids[0]);
         assert_eq!(prepares[1], ids[1]);
+    }
+
+    #[test]
+    fn warm_bank_skips_redundant_get_within_ttl_and_reprepares_after_expiry() {
+        let (url, mock) = spawn_mock_radiance();
+        let http = Client::new();
+        let p = sample_primitive("1");
+
+        // With default TTL, repeated warm turns skip GET /v1/native/banks completely.
+        let state_ttl = Mutex::new(BankState::with_capacity_and_ttl(4, Duration::from_secs(30)));
+        let id = sync_bank_with_radiance(&http, &url, &state_ttl, "qwen4-35b-a3b", &p)
+            .unwrap()
+            .unwrap();
+        let id2 = sync_bank_with_radiance(&http, &url, &state_ttl, "qwen4-35b-a3b", &p)
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, id2);
+        assert_eq!(mock.lock().unwrap().list_gets, 0);
+        assert_eq!(mock.lock().unwrap().prepares.len(), 1);
+
+        // With zero TTL (simulating expired liveness), a vanished bank on Radiance
+        // is detected via GET and transparently re-prepared.
+        let state_zero = Mutex::new(BankState::with_capacity_and_ttl(4, Duration::ZERO));
+        sync_bank_with_radiance(&http, &url, &state_zero, "gemma4-12b", &p).unwrap();
+        mock.lock().unwrap().banks.clear();
+        sync_bank_with_radiance(&http, &url, &state_zero, "gemma4-12b", &p).unwrap();
+        let st = mock.lock().unwrap();
+        assert_eq!(st.list_gets, 1);
+        assert_eq!(st.prepares.len(), 3);
     }
 }

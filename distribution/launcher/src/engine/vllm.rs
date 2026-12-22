@@ -83,7 +83,7 @@ impl InferenceEngine for VllmEngine {
             fs::canonicalize(&connection.memory_root)? == fs::canonicalize(&self.memory_root)?,
             "connection belongs to another managed memory root"
         );
-        thin_client::open(&connection)?;
+        let identity = thin_client::open(&connection)?;
         runtime::clean_sockets(&self.memory_root)?;
 
         let mut serving: Value = serde_json::from_slice(&fs::read(&self.args.config)?)?;
@@ -98,20 +98,9 @@ impl InferenceEngine for VllmEngine {
 
         let model_dir = PathBuf::from(serving["model"].as_str().context("model required")?);
         let config_raw = fs::read(model_dir.join("config.json"))?;
-        let identity = thin_client::open(&connection)?;
         // Recipient is bound to the actual enrolled identity, never supplied
         // by the HTTP caller or an operator-maintained account map.
-        let home = connection
-            .thinclient_home
-            .as_ref()
-            .context("thin client required")?;
-        let recipient = hex::encode(Sha256::digest(
-            [
-                connection.endpoint.as_bytes(),
-                &fs::read(home.join("tls/client.crt"))?,
-            ]
-            .concat(),
-        ));
+        let recipient = identity.recipient;
         let actual = hex::encode(Sha256::digest(config_raw));
         primitive::fetch(&identity.http, &connection, "native memory connection", 64)?;
 

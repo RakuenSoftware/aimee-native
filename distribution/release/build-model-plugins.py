@@ -16,7 +16,7 @@ import sys
 import tempfile
 import zipfile
 
-from model_plugin_layout import COMMON_MODULES, MODELS, PUBLIC_MODULES, BINDING_SOURCE, shared_source, write_binding
+from model_plugin_layout import COMMON_MODULES, MODELS, MODEL_SPECS, PUBLIC_MODULES, BINDING_SOURCE, shared_source, write_binding
 
 
 def build_shared_runtime(repo, output, version):
@@ -34,6 +34,7 @@ def build_shared_runtime(repo, output, version):
         for module in (*COMMON_MODULES, *PUBLIC_MODULES):
             (package / (module + '.py')).write_text(shared_source(origin, module))
         (package / '_model.py').write_text(BINDING_SOURCE)
+        shutil.copyfile(repo / 'distribution/models.json', package / 'models.json')
         shutil.copyfile(Path(env['CARGO_TARGET_DIR']) / 'release/aimee-model-client', package / 'native/aimee-model-client')
         (package / 'native/aimee-model-client').chmod(0o755)
         (root / 'setup.py').write_text(f'''from setuptools import setup, Extension
@@ -49,7 +50,7 @@ ext_modules=cythonize([Extension('aimee_native_runtime.'+name,['aimee_native_run
 class Binary(Distribution):
  def has_ext_modules(self): return True
 setup(name='aimee-native-runtime',version={version!r},license='AGPL-3.0-only',license_files=['LICENSE'],url='https://github.com/RakuenSoftware/aimee-native',packages=['aimee_native_runtime'],
-package_data={{'aimee_native_runtime':['native/*','*.so']}},distclass=Binary,python_requires='>=3.12')
+package_data={{'aimee_native_runtime':['native/*','*.so','models.json']}},distclass=Binary,python_requires='>=3.12')
 ''')
         subprocess.run([sys.executable, 'setup.py', 'bdist_wheel', '--dist-dir', str(output / 'wheels')], cwd=root, check=True)
     wheel = next((output / 'wheels').glob('aimee_native_runtime-' + version + '-*.whl'))
@@ -113,7 +114,7 @@ def build(model, package, source, output, version):
     from .model_adapter import ModelAdapter
     ModelAdapter(config)
     from .compatibility''', 1)
-        if model in ("gemma4-e2b", "gemma4-e4b"):
+        if MODEL_SPECS[model].get("shared_kv_plugin"):
             shutil.copyfile(repo / "distribution/release/small_model_capture.py", pkg / "small_model_capture.py")
             registration = registration.replace('    ModelAdapter(config)\n',
                 '    ModelAdapter(config)\n    from .small_model_capture import install\n    install()\n')
