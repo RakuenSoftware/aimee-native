@@ -1,7 +1,6 @@
 use aimee_native_launcher as native;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs,
     io::{self, Read},
@@ -50,42 +49,12 @@ enum Action {
     Doctor,
 }
 
-fn private_aimee_file(path: &Path) -> Result<Vec<u8>> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("missing Aimee enrollment file: {}", path.display()))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.permissions().mode() & 0o077 == 0,
-        "Aimee enrollment file must be a regular, owner-only file: {}",
-        path.display()
-    );
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)?;
-    Ok(contents)
-}
-
 fn enrolled_connection(root: &Path, home: &Path) -> Result<native::Config> {
-    let remote = String::from_utf8(private_aimee_file(&home.join("remote.conf"))?)?;
-    let endpoint = remote
-        .lines()
-        .next()
-        .context("Aimee remote URL is missing")?
-        .to_owned();
-    Ok(native::Config {
-        schema: 1,
-        endpoint,
-        token_file: root.join("thinclient-managed"),
-        memory_root: root.join("memory"),
-        ca_file: None,
-        client_identity: None,
-        connect_address: None,
-        thinclient_home: Some(home.to_path_buf()),
-    })
+    native::thin_client::enrolled_connection(
+        root.join("thinclient-managed"),
+        root.join("memory"),
+        home,
+    )
 }
 
 fn connect_from_aimee(root: &Path, home: &Path) -> Result<()> {
@@ -229,6 +198,7 @@ fn main() {
 #[cfg(test)]
 mod aimee_enrollment_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     #[test]
@@ -242,7 +212,7 @@ mod aimee_enrollment_tests {
                 .is_err()
         );
         fs::set_permissions(&remote, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(private_aimee_file(&remote).is_err());
+        assert!(native::thin_client::read_private_file(&remote).is_err());
     }
 
     #[test]

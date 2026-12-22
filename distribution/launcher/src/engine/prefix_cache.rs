@@ -9,10 +9,9 @@
 //! declarative [`PrefixCacheProfile`] composed on top of [`PrefixCacheEngine`].
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
-use super::llamacpp::{attach_bank_to_request, render_bank_prefix};
 use super::{
     InferenceEngine, MemoryPolicy, ModelBankLru, PrefixCacheArgs, attach_ephemeral_slot2_tail,
-    compute_bank_identity, format_memory_text,
+    compute_bank_identity, format_memory_text, prepend_system_prefix, render_bank_prefix,
 };
 use crate::Config;
 use crate::primitive::Primitive;
@@ -65,6 +64,8 @@ pub struct PrefixCacheServeOptions {
     pub limit_tokens: u32,
     pub store: String,
     pub warm_on_cold: bool,
+    pub native_tools: bool,
+    pub native_budget_tokens: u32,
 }
 
 /// Composable [`InferenceEngine`] for SGLang, MLX, Strata, and Basalt.
@@ -89,14 +90,21 @@ impl PrefixCacheEngine {
         Self {
             options: PrefixCacheServeOptions {
                 profile,
-                listen: args.listen,
+                listen: args.common.listen,
                 upstream_url,
-                default_model: args.model.or(fallback_model),
-                limit_tokens: args.limit_tokens,
-                store: args.store,
+                default_model: args.common.model.or(fallback_model),
+                limit_tokens: args.common.limit_tokens,
+                store: args.common.store,
                 warm_on_cold: !args.no_warm_on_cold,
+                native_tools: args.common.native_tools,
+                native_budget_tokens: args.common.native_budget_tokens,
             },
         }
+    }
+
+    fn policy(&self) -> Result<MemoryPolicy> {
+        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
     }
 }
 
@@ -106,7 +114,7 @@ impl InferenceEngine for PrefixCacheEngine {
     }
 
     fn validate(&self) -> Result<()> {
-        let _ = MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?;
+        let _ = self.policy()?;
         ensure!(
             !self.options.listen.trim().is_empty(),
             "{} listen address must be non-empty",
@@ -130,11 +138,7 @@ impl InferenceEngine for PrefixCacheEngine {
 /// prefix caches (RadixAttention, MLX prompt cache, Strata/Basalt prefix cache)
 /// achieve 100% prefix match across turns.
 pub fn attach_prefix_to_request(body: &mut Value, bank_prefix: &str) {
-    attach_bank_to_request(body, bank_prefix, 0);
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("id_slot");
-        obj.remove("cache_prompt");
-    }
+    prepend_system_prefix(body, bank_prefix);
 }
 
 pub struct WarmPrefixState(ModelBankLru);
@@ -175,11 +179,7 @@ pub fn sync_prefix_bank(
     primitive: &Primitive,
 ) -> Result<Option<(String, String)>> {
     let base = upstream_url.trim_end_matches('/');
-    let has_instructions = primitive
-        .instructions
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if primitive.records.is_empty() && !has_instructions {
+    if primitive.is_empty() {
         return Ok(None);
     }
 
@@ -187,7 +187,7 @@ pub fn sync_prefix_bank(
     let bank_prefix = render_bank_prefix(&format_memory_text(primitive));
 
     {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.contains(model, &bank_id) {
             guard.touch(model, &bank_id);
             return Ok(Some((bank_id, bank_prefix)));
@@ -222,7 +222,10 @@ pub fn sync_prefix_bank(
         );
     }
 
-    state.lock().unwrap().record(model, bank_id.clone());
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(model, bank_id.clone());
     Ok(Some((bank_id, bank_prefix)))
 }
 
@@ -251,15 +254,7 @@ impl BridgeBackend for PrefixCacheBridgeBackend {
         primitive: &Primitive,
         body: &mut Value,
     ) -> Result<()> {
-        let static_only = Primitive {
-            schema: primitive.schema,
-            instructions: primitive.instructions.clone(),
-            tool_bank: primitive.tool_bank.clone(),
-            tool_bank_digest: primitive.tool_bank_digest.clone(),
-            prefetch_hints: Vec::new(),
-            prefetch_context: None,
-            records: Vec::new(),
-        };
+        let static_only = primitive.static_only();
         if let Some((_bank_id, bank_prefix)) = sync_prefix_bank(
             http,
             self.opts.upstream_url.trim_end_matches('/'),
@@ -277,7 +272,8 @@ impl BridgeBackend for PrefixCacheBridgeBackend {
 }
 
 pub fn serve_prefix_cache(connection: Config, opts: PrefixCacheServeOptions) -> Result<()> {
-    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?;
+    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
@@ -370,11 +366,15 @@ mod tests {
             let engine = PrefixCacheEngine::from_args(
                 profile,
                 PrefixCacheArgs {
-                    listen: "127.0.0.1:8001".into(),
+                    common: crate::engine::CommonBridgeArgs {
+                        listen: "127.0.0.1:8001".into(),
+                        model: None,
+                        limit_tokens: 6144,
+                        store: "all".into(),
+                        native_tools: true,
+                        native_budget_tokens: 16384,
+                    },
                     upstream_url: None,
-                    model: None,
-                    limit_tokens: 6144,
-                    store: "all".into(),
                     no_warm_on_cold: false,
                 },
                 Some("qwen4-35b-a3b".into()),

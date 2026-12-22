@@ -110,21 +110,8 @@ fn main() -> Result<()> {
             let home = native::thin_client::resolve_aimee_home(aimee_home)?;
             // The shared thin-client reader checks ownership, mode, certificate
             // and endpoint on every request; only this profile path is stored.
-            let remote = fs::read_to_string(home.join("remote.conf"))?;
-            let connection = native::Config {
-                schema: 1,
-                endpoint: remote
-                    .lines()
-                    .next()
-                    .context("missing enrolled endpoint")?
-                    .to_owned(),
-                token_file: root.join("unused"),
-                memory_root: memory,
-                ca_file: None,
-                client_identity: None,
-                connect_address: None,
-                thinclient_home: Some(home),
-            };
+            let connection =
+                native::thin_client::enrolled_connection(root.join("unused"), memory, &home)?;
             let auth = native::thin_client::open(&connection)?;
             native::primitive::fetch(&auth.http, &connection, "native memory connection", 64)?;
             native::atomic(&connection_path, &serde_json::to_vec(&connection)?)?;
