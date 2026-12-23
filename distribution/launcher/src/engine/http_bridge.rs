@@ -269,36 +269,78 @@ fn is_compaction_request(body: &Value) -> bool {
         .any(check_msg)
 }
 
-/// Cap thinking/reasoning tokens on compaction turns so reasoning models (such
-/// as NemoChonk Nano / Qwen4) cannot exhaust the entire `max_tokens` budget in
-/// `<think>` blocks and abort compaction with `finish_reason=length`.
+/// Cap thinking/reasoning tokens so reasoning models (such as NemoChonk Nano /
+/// Qwen4 under `reasoning-effort-map: medium=high`) cannot exhaust 100% of
+/// `max_tokens` inside `<think>` blocks and return zero visible content with
+/// `finish_reason=length`:
+/// - Compaction/handoff turns: force `reasoning_effort = "low"` (unless already
+///   none/minimal/low) and cap `thinking_budget = clamp(max_tokens / 4, 512..=4096)`.
+/// - Short non-tool calls (`tools` absent/empty and `max_tokens <= 4096`, e.g.
+///   background synthesis, fact extraction, title generation): default unset
+///   `reasoning_effort` to `"low"` and cap `thinking_budget = clamp(max_tokens / 4, 128..=1024)`.
+/// - General calls with an explicit `max_tokens` and no caller-supplied
+///   `thinking_budget`: cap `thinking_budget` to at most 75% of `max_tokens`
+///   (unless `reasoning_effort` is `"none"` or `"minimal"`), preserving at
+///   least 25% output headroom for the final answer or tool call.
 fn apply_compaction_thinking_guard(body: &mut Value) {
-    if !is_compaction_request(body) {
-        return;
-    }
+    let is_compaction = is_compaction_request(body);
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    let max_tokens = obj
+    let explicit_max_tokens = obj
         .get("max_tokens")
         .or_else(|| obj.get("max_completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(16_384);
-    let cap_budget = (max_tokens / 4).clamp(512, 4096);
-    let keep_existing_effort = obj
+        .and_then(Value::as_u64);
+    let effort_is_off = obj
         .get("reasoning_effort")
         .and_then(Value::as_str)
-        .is_some_and(|s| {
-            s.eq_ignore_ascii_case("none")
-                || s.eq_ignore_ascii_case("minimal")
-                || s.eq_ignore_ascii_case("low")
-        });
-    if !keep_existing_effort {
-        obj.insert("reasoning_effort".into(), json!("low"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("minimal"));
+
+    if is_compaction {
+        let max_tokens = explicit_max_tokens.unwrap_or(16_384);
+        let cap_budget = (max_tokens / 4).clamp(512, 4096);
+        let keep_existing_effort = effort_is_off
+            || obj
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("low"));
+        if !keep_existing_effort {
+            obj.insert("reasoning_effort".into(), json!("low"));
+        }
+        let existing_budget = obj.get("thinking_budget").and_then(Value::as_u64);
+        if existing_budget.is_none_or(|b| b > cap_budget) {
+            obj.insert("thinking_budget".into(), json!(cap_budget));
+        }
+        return;
     }
-    let existing_budget = obj.get("thinking_budget").and_then(Value::as_u64);
-    if existing_budget.is_none_or(|b| b > cap_budget) {
-        obj.insert("thinking_budget".into(), json!(cap_budget));
+
+    if effort_is_off {
+        return;
+    }
+    let Some(max_tokens) = explicit_max_tokens.filter(|&m| m > 0) else {
+        return;
+    };
+    let has_tools = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+
+    if !has_tools && max_tokens <= 4096 {
+        let cap_budget = (max_tokens / 4).clamp(128, 1024).min(max_tokens / 2);
+        if obj.get("reasoning_effort").is_none() {
+            obj.insert("reasoning_effort".into(), json!("low"));
+        }
+        if obj.get("thinking_budget").is_none() && cap_budget > 0 {
+            obj.insert("thinking_budget".into(), json!(cap_budget));
+        }
+        return;
+    }
+
+    if obj.get("thinking_budget").is_none() {
+        let cap_budget = (max_tokens * 3) / 4;
+        if cap_budget > 0 {
+            obj.insert("thinking_budget".into(), json!(cap_budget));
+        }
     }
 }
 
@@ -1858,6 +1900,7 @@ mod tests {
         let mut normal = json!({
             "model": "nemochonk-nano-95b",
             "max_tokens": 32768,
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
             "messages": [
                 {"role": "user", "content": "Implement the parser fix."}
             ]
@@ -1865,7 +1908,39 @@ mod tests {
         assert!(!is_compaction_request(&normal));
         apply_compaction_thinking_guard(&mut normal);
         assert!(normal.get("reasoning_effort").is_none());
-        assert!(normal.get("thinking_budget").is_none());
+        assert_eq!(normal["thinking_budget"], 24576);
+
+        let mut short_synth = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 2048,
+            "messages": [
+                {"role": "system", "content": "Extract structured JSON facts."},
+                {"role": "user", "content": "Turn transcript..."}
+            ]
+        });
+        assert!(!is_compaction_request(&short_synth));
+        apply_compaction_thinking_guard(&mut short_synth);
+        assert_eq!(short_synth["reasoning_effort"], "low");
+        assert_eq!(short_synth["thinking_budget"], 512);
+
+        let mut caller_budget = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 2048,
+            "thinking_budget": 1000,
+            "messages": [{"role": "user", "content": "Custom budget"}]
+        });
+        apply_compaction_thinking_guard(&mut caller_budget);
+        assert_eq!(caller_budget["thinking_budget"], 1000);
+
+        let mut no_think = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 2048,
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "Fast reply"}]
+        });
+        apply_compaction_thinking_guard(&mut no_think);
+        assert_eq!(no_think["reasoning_effort"], "none");
+        assert!(no_think.get("thinking_budget").is_none());
     }
 
     #[test]
