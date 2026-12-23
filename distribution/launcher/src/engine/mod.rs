@@ -350,6 +350,16 @@ pub fn run<E: InferenceEngine>(engine: &E, connection: Config) -> Result<()> {
     engine.serve(connection)
 }
 
+fn merge_baseline_primitive(query_prim: &mut Primitive, mut baseline: Primitive) -> Primitive {
+    if baseline.instructions.is_none() {
+        baseline.instructions = query_prim.instructions.take();
+    }
+    if baseline.prefetch_hints.is_empty() {
+        baseline.prefetch_hints = std::mem::take(&mut query_prim.prefetch_hints);
+    }
+    baseline
+}
+
 /// Fetch Aimee-authorized native memory using the shared query + `session_start`
 /// baseline fallback contract.
 ///
@@ -395,13 +405,10 @@ pub fn fetch_effective_memory(
         req.cwd = ctx.cwd;
         req.expected_recipient = recipient;
         match fetch_request(http, connection, &req) {
-            Ok(mut baseline)
+            Ok(baseline)
                 if !baseline.records.is_empty() || baseline.instructions.is_some() =>
             {
-                if baseline.instructions.is_none() {
-                    baseline.instructions = primitive.instructions.take();
-                }
-                primitive = baseline;
+                primitive = merge_baseline_primitive(&mut primitive, baseline);
             }
             Ok(_) => {}
             Err(_) if trimmed_query.is_some() => {}
@@ -792,6 +799,46 @@ mod tests {
         assert!(MemoryPolicy::new("invalid", 1024).is_err());
         assert!(MemoryPolicy::new("all", 32).is_err());
         assert!(MemoryPolicy::new("all", 16384).is_err());
+    }
+
+    #[test]
+    fn merge_baseline_primitive_preserves_query_prefetch_hints_and_instructions() {
+        let mut query_prim = Primitive {
+            schema: 1,
+            instructions: Some("slot0-query".into()),
+            tool_bank: None,
+            tool_bank_digest: None,
+            prefetch_hints: vec![crate::primitive::PrefetchHint {
+                kind: "path".into(),
+                value: "src/server/server_http.c".into(),
+            }],
+            prefetch_context: None,
+            records: Vec::new(),
+        };
+        let baseline = Primitive {
+            schema: 1,
+            instructions: None,
+            tool_bank: None,
+            tool_bank_digest: None,
+            prefetch_hints: Vec::new(),
+            prefetch_context: None,
+            records: vec![crate::primitive::SourceRecord {
+                id: 1,
+                version: crate::primitive::SourceVersion {
+                    schema_version: 1,
+                    owner_id: "o1".into(),
+                    record_id: "r1".into(),
+                    record_revision: "1".into(),
+                },
+                content: "remember this".into(),
+            }],
+        };
+        let merged = merge_baseline_primitive(&mut query_prim, baseline);
+        assert_eq!(merged.records.len(), 1);
+        assert_eq!(merged.instructions.as_deref(), Some("slot0-query"));
+        assert_eq!(merged.prefetch_hints.len(), 1);
+        assert_eq!(merged.prefetch_hints[0].kind, "path");
+        assert_eq!(merged.prefetch_hints[0].value, "src/server/server_http.c");
     }
 
     #[test]
