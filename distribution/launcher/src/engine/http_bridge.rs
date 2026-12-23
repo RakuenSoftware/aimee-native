@@ -33,7 +33,7 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 /// Upstream HTTP timeout for inference requests (long enough to cover
 /// cold-cache 200k-262k prefills plus multi-minute reasoning completions).
-const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(1200);
+const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Periodic SSE comment interval while waiting on upstream prefill so
 /// intermediate proxies stay alive and dead downstream peers (`CLOSE-WAIT`)
@@ -217,6 +217,89 @@ fn is_short_utility_request(body: &Value) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("none"));
     !has_tools && no_thinking && matches!(max_tokens, Some(1..=512))
+}
+
+/// Returns true when the request is a conversation compaction / handoff summary
+/// turn (e.g. OpenCode or Claude Code appending a summarization prompt while
+/// keeping the existing tool definitions intact for KV prefix reuse).
+fn is_compaction_request(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    const MARKERS: &[&str] = &[
+        "provide a detailed prompt for continuing our conversation",
+        "focus on information that would be helpful for continuing the conversation",
+        "your task is to create a detailed summary of the conversation",
+        "create a detailed summary of the conversation",
+        "detailed summary of the conversation",
+        "summarize our conversation",
+        "compaction summary",
+    ];
+    let check_msg = |msg: &Value| -> bool {
+        match msg.get("content") {
+            Some(Value::String(s)) => {
+                let lower = s.to_ascii_lowercase();
+                MARKERS.iter().any(|m| lower.contains(m))
+            }
+            Some(Value::Array(parts)) => parts.iter().any(|p| {
+                p.get("text")
+                    .and_then(Value::as_str)
+                    .map(|s| {
+                        let lower = s.to_ascii_lowercase();
+                        MARKERS.iter().any(|m| lower.contains(m))
+                    })
+                    .unwrap_or(false)
+            }),
+            _ => false,
+        }
+    };
+    // Check the last user message (OpenCode/Claude Code append the compaction
+    // prompt as the final user turn) or any system message.
+    if let Some(last_user) = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        && check_msg(last_user)
+    {
+        return true;
+    }
+    messages
+        .iter()
+        .filter(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")))
+        .any(check_msg)
+}
+
+/// Cap thinking/reasoning tokens on compaction turns so reasoning models (such
+/// as NemoChonk Nano / Qwen4) cannot exhaust the entire `max_tokens` budget in
+/// `<think>` blocks and abort compaction with `finish_reason=length`.
+fn apply_compaction_thinking_guard(body: &mut Value) {
+    if !is_compaction_request(body) {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let max_tokens = obj
+        .get("max_tokens")
+        .or_else(|| obj.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(16_384);
+    let cap_budget = (max_tokens / 4).clamp(512, 4096);
+    let keep_existing_effort = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("none")
+                || s.eq_ignore_ascii_case("minimal")
+                || s.eq_ignore_ascii_case("low")
+        });
+    if !keep_existing_effort {
+        obj.insert("reasoning_effort".into(), json!("low"));
+    }
+    let existing_budget = obj.get("thinking_budget").and_then(Value::as_u64);
+    if existing_budget.is_none_or(|b| b > cap_budget) {
+        obj.insert("thinking_budget".into(), json!(cap_budget));
+    }
 }
 
 /// Extract `(project, cwd)` from explicit system/user working-directory markers
@@ -975,6 +1058,7 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             req.respond(json_context_overflow_error(&overflow_msg))?;
             return Ok(());
         }
+        apply_compaction_thinking_guard(&mut body);
         if std::env::var_os("AIMEE_NATIVE_DEBUG_PREFIX").is_some() {
             log_prefix_fingerprint(&body);
         }
@@ -1742,6 +1826,46 @@ mod tests {
             "max_tokens": 64,
             "messages": [{"role": "user", "content": "reasoning unset"}]
         })));
+    }
+
+    #[test]
+    fn compaction_thinking_guard_caps_reasoning_while_preserving_tools() {
+        let mut body = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 16597,
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "messages": [
+                {"role": "system", "content": "You are an engineer."},
+                {"role": "user", "content": "Provide a detailed prompt for continuing our conversation above. Focus on information that would be helpful for continuing the conversation."}
+            ]
+        });
+        assert!(is_compaction_request(&body));
+        apply_compaction_thinking_guard(&mut body);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["thinking_budget"], 4096);
+
+        let mut tight = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 8000,
+            "messages": [
+                {"role": "user", "content": "Summarize our conversation so far."}
+            ]
+        });
+        apply_compaction_thinking_guard(&mut tight);
+        assert_eq!(tight["reasoning_effort"], "low");
+        assert_eq!(tight["thinking_budget"], 2000);
+
+        let mut normal = json!({
+            "model": "nemochonk-nano-95b",
+            "max_tokens": 32768,
+            "messages": [
+                {"role": "user", "content": "Implement the parser fix."}
+            ]
+        });
+        assert!(!is_compaction_request(&normal));
+        apply_compaction_thinking_guard(&mut normal);
+        assert!(normal.get("reasoning_effort").is_none());
+        assert!(normal.get("thinking_budget").is_none());
     }
 
     #[test]
