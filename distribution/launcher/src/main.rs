@@ -182,7 +182,7 @@ fn run() -> Result<()> {
             println!("root: {}", root.display());
             println!("connected: {}", root.join("config.json").exists());
             println!("supported_models: {}", native::engine::SUPPORTED_MODELS.join(", "));
-            println!("engines: vllm, radiance, llamacpp, sglang, mlx, strata, basalt");
+            println!("engines: vllm, radiance, smoothinfer, llamacpp, sglang, mlx, strata, basalt");
         }
     }
     Ok(())

@@ -12,6 +12,7 @@ from aimee_vllm.engines import (
     PrefixCacheEngineClient,
     RadianceEngine,
     SUPPORTED_MODELS,
+    SmoothinferEngine,
     VllmEngine,
     engine_for_subcommand,
     enrolled_subcommands,
@@ -32,6 +33,7 @@ class EngineRegistryTests(unittest.TestCase):
     def test_builtin_vllm_and_radiance_engines_are_registered(self):
         self.assertIsInstance(get_engine('vllm'), VllmEngine)
         self.assertIsInstance(get_engine('radiance'), RadianceEngine)
+        self.assertIsInstance(get_engine('smoothinfer'), SmoothinferEngine)
         self.assertIsInstance(get_engine('llamacpp'), LlamaCppEngine)
         for name, subcmd in (
             ('sglang', 'serve-sglang'),
@@ -45,10 +47,12 @@ class EngineRegistryTests(unittest.TestCase):
             self.assertIn(subcmd, enrolled_subcommands())
         self.assertIs(engine_for_subcommand('serve'), get_engine('vllm'))
         self.assertIs(engine_for_subcommand('serve-radiance'), get_engine('radiance'))
+        self.assertIs(engine_for_subcommand('serve-smoothinfer'), get_engine('smoothinfer'))
         self.assertIs(engine_for_subcommand('serve-llamacpp'), get_engine('llamacpp'))
         self.assertIn('connect-aimee', enrolled_subcommands())
         self.assertIn('serve', enrolled_subcommands())
         self.assertIn('serve-radiance', enrolled_subcommands())
+        self.assertIn('serve-smoothinfer', enrolled_subcommands())
         self.assertIn('serve-llamacpp', enrolled_subcommands())
         self.assertEqual(len(SUPPORTED_MODELS), 8)
 
@@ -111,6 +115,26 @@ class EngineRegistryTests(unittest.TestCase):
                 }))
                 args, _ = command(path)
                 self.assertEqual(args[:2], ['aimee-native', 'serve-radiance'])
+                self.assertEqual(args[args.index('--model') + 1], adapter)
+                self.assertEqual(args[args.index('--limit-tokens') + 1], '4096')
+
+    def test_smoothinfer_engine_builds_command_for_all_supported_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'serving.json'
+            for adapter in SUPPORTED_MODELS:
+                path.write_text(json.dumps({
+                    'engine': 'smoothinfer',
+                    'adapter': adapter,
+                    'smoothinfer': {
+                        'listen': '127.0.0.1:8001',
+                        'smoothinfer_url': 'http://127.0.0.1:8080',
+                        'store': 'all',
+                        'limit_tokens': 4096,
+                    },
+                }))
+                args, _ = command(path)
+                self.assertEqual(args[:2], ['aimee-native', 'serve-smoothinfer'])
+                self.assertEqual(args[args.index('--smoothinfer-url') + 1], 'http://127.0.0.1:8080')
                 self.assertEqual(args[args.index('--model') + 1], adapter)
                 self.assertEqual(args[args.index('--limit-tokens') + 1], '4096')
 

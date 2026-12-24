@@ -163,6 +163,15 @@ pub struct RadianceArgs {
     pub radiance_url: String,
 }
 
+/// Shared CLI arguments for launching the Smoothinfer heterogeneous engine bridge.
+#[derive(Clone, Debug, Args)]
+pub struct SmoothinferArgs {
+    #[command(flatten)]
+    pub common: CommonBridgeArgs,
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    pub smoothinfer_url: String,
+}
+
 /// Shared CLI arguments for launching the llama.cpp (`llama-server`) engine bridge.
 #[derive(Clone, Debug, Args)]
 pub struct LlamaCppArgs {
@@ -247,6 +256,8 @@ impl ModelBankLru {
 pub enum ProxyEngineCommand {
     /// Serve an OpenAI-compatible native-memory bridge in front of a Radiance server.
     ServeRadiance(RadianceArgs),
+    /// Serve an OpenAI-compatible native-memory bridge in front of a Smoothinfer server.
+    ServeSmoothinfer(SmoothinferArgs),
     /// Serve an OpenAI-compatible native-memory bridge in front of a llama.cpp (`llama-server`) instance.
     ServeLlamacpp(LlamaCppArgs),
     /// Serve an OpenAI-compatible native-memory bridge in front of an SGLang server (RadixAttention).
@@ -263,6 +274,7 @@ impl ProxyEngineCommand {
     pub fn subcommand_name(&self) -> &'static str {
         match self {
             Self::ServeRadiance(_) => "serve-radiance",
+            Self::ServeSmoothinfer(_) => "serve-smoothinfer",
             Self::ServeLlamacpp(_) => "serve-llamacpp",
             Self::ServeSglang(_) => "serve-sglang",
             Self::ServeMlx(_) => "serve-mlx",
@@ -276,6 +288,10 @@ impl ProxyEngineCommand {
             Self::ServeRadiance(args) => {
                 run(&radiance::RadianceEngine::from_args(args, fallback_model), connection)
             }
+            Self::ServeSmoothinfer(args) => run(
+                &radiance::SmoothinferEngine::from_args(args, fallback_model),
+                connection,
+            ),
             Self::ServeLlamacpp(args) => {
                 run(&llamacpp::LlamaCppEngine::from_args(args, fallback_model), connection)
             }
@@ -853,6 +869,7 @@ mod tests {
 
         for subcmd in [
             "serve-radiance",
+            "serve-smoothinfer",
             "serve-llamacpp",
             "serve-sglang",
             "serve-mlx",
