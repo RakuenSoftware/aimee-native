@@ -241,6 +241,16 @@ class RadianceEngine(BridgeEngineClient):
     default_url = 'http://127.0.0.1:8000'
 
 
+class SmoothinferEngine(BridgeEngineClient):
+    """Smoothinfer heterogeneous native-bank HTTP bridge backend."""
+
+    name = 'smoothinfer'
+    subcommands = ('serve-smoothinfer',)
+    url_flag = '--smoothinfer-url'
+    url_key = 'smoothinfer_url'
+    default_url = 'http://127.0.0.1:8080'
+
+
 class LlamaCppEngine(BridgeEngineClient):
     """Unmodified `llama.cpp` (`llama-server`) slot save/restore bridge backend."""
 
@@ -309,6 +319,7 @@ def enrolled_subcommands() -> tuple[str, ...]:
 
 register_engine(VllmEngine())
 register_engine(RadianceEngine())
+register_engine(SmoothinferEngine())
 register_engine(LlamaCppEngine())
 register_engine(PrefixCacheEngineClient('sglang', 'serve-sglang', 'http://127.0.0.1:30000'))
 register_engine(PrefixCacheEngineClient('mlx', 'serve-mlx', 'http://127.0.0.1:8080'))

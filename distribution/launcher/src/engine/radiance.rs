@@ -8,9 +8,11 @@
 
 use super::http_bridge::{BridgeBackend, serve_bridge};
 use super::{
-    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs, attach_ephemeral_slot2_tail,
-    compute_static_bank_identity, format_static_bank_text, model_pins_qsa,
+    InferenceEngine, MemoryPolicy, ModelBankLru, RadianceArgs, SmoothinferArgs,
+    attach_ephemeral_slot2_tail, compute_static_bank_identity, format_dynamic_memory_text,
+    format_static_bank_text, model_pins_qsa,
 };
+use sha2::{Digest, Sha256};
 pub use super::{SUPPORTED_MODELS, compute_bank_identity, extract_task_hint, format_memory_text};
 use crate::Config;
 use crate::primitive::Primitive;
@@ -156,6 +158,10 @@ impl BankState {
         }
     }
 
+    pub(crate) fn tokens_for(&self, model: &str, bank_id: &str) -> u64 {
+        self.tokens(model, bank_id)
+    }
+
     fn tokens(&self, model: &str, bank_id: &str) -> u64 {
         self.bank_tokens
             .get(&(model.to_string(), bank_id.to_string()))
@@ -192,6 +198,8 @@ struct BankPrepareSpec<'a> {
     bank_id: String,
     revision: String,
     text: String,
+    slot: Option<u8>,
+    parent_bank_id: Option<String>,
     log_label: &'a str,
 }
 
@@ -206,6 +214,8 @@ fn ensure_bank_prepared(
         bank_id,
         revision,
         text,
+        slot,
+        parent_bank_id,
         log_label,
     } = spec;
     let base = radiance_url.trim_end_matches('/');
@@ -257,13 +267,19 @@ fn ensure_bank_prepared(
     }
 
     let pin_qsa = model_pins_qsa(model);
-    let bank_payload = json!({
+    let mut bank_payload = json!({
         "model": model,
         "id": bank_id,
         "revision": revision,
         "text": text,
         "pin_qsa": pin_qsa,
     });
+    if let Some(s) = slot {
+        bank_payload["slot"] = json!(s);
+    }
+    if let Some(ref pid) = parent_bank_id {
+        bank_payload["parent_bank_id"] = json!(pid);
+    }
     let resp = http
         .post(format!("{base}/v1/native/banks"))
         .json(&bank_payload)
@@ -336,6 +352,8 @@ pub fn sync_bank_with_radiance(
             bank_id,
             revision,
             text,
+            slot: None,
+            parent_bank_id: None,
             log_label: &label,
         },
     )
@@ -368,6 +386,8 @@ pub fn sync_static_bank_with_radiance(
             bank_id,
             revision,
             text,
+            slot: None,
+            parent_bank_id: None,
             log_label: "static slot0+1 bank",
         },
     )
@@ -434,6 +454,300 @@ pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<
         connection,
         policy,
         RadianceBridgeBackend {
+            opts,
+            state: Mutex::new(BankState::default()),
+        },
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct SmoothinferServeOptions {
+    pub listen: String,
+    pub smoothinfer_url: String,
+    pub default_model: Option<String>,
+    pub limit_tokens: u32,
+    pub store: String,
+    pub native_tools: bool,
+    pub native_budget_tokens: u32,
+}
+
+/// Smoothinfer heterogeneous engine backend implementing [`InferenceEngine`].
+/// Speaks Smoothinfer's `/v1/native/banks`, `/v1/native/banks/delete`, and
+/// `native_bank_id` protocol (Attention KV + GDN/GDP/PLE recurrent checkpoints).
+#[derive(Clone, Debug)]
+pub struct SmoothinferEngine {
+    pub options: SmoothinferServeOptions,
+}
+
+impl SmoothinferEngine {
+    pub fn new(options: SmoothinferServeOptions) -> Self {
+        Self { options }
+    }
+
+    pub fn from_args(args: SmoothinferArgs, fallback_model: Option<String>) -> Self {
+        Self {
+            options: SmoothinferServeOptions {
+                listen: args.common.listen,
+                smoothinfer_url: args.smoothinfer_url,
+                default_model: args.common.model.or(fallback_model),
+                limit_tokens: args.common.limit_tokens,
+                store: args.common.store,
+                native_tools: args.common.native_tools,
+                native_budget_tokens: args.common.native_budget_tokens,
+            },
+        }
+    }
+
+    fn policy(&self) -> Result<MemoryPolicy> {
+        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
+    }
+}
+
+impl InferenceEngine for SmoothinferEngine {
+    fn name(&self) -> &'static str {
+        "smoothinfer"
+    }
+
+    fn validate(&self) -> Result<()> {
+        let _ = self.policy()?;
+        ensure!(
+            !self.options.listen.trim().is_empty(),
+            "Smoothinfer listen address must be non-empty"
+        );
+        ensure!(
+            !self.options.smoothinfer_url.trim().is_empty(),
+            "Smoothinfer upstream URL must be non-empty"
+        );
+        Ok(())
+    }
+
+    fn serve(&self, connection: Config) -> Result<()> {
+        serve_smoothinfer(connection, self.options.clone())
+    }
+}
+
+/// Deterministic identity for an independent Slot 0 (persona instructions) bank.
+pub fn compute_slot0_bank_identity(model: &str, instructions: &str) -> Option<(String, String)> {
+    let trimmed = instructions.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"slot0-v1\0");
+    h.update(model.as_bytes());
+    h.update(b"\0");
+    h.update(trimmed.as_bytes());
+    let digest = hex::encode(h.finalize());
+    Some((format!("aimee-slot0-{}", &digest[..20]), digest))
+}
+
+/// Deterministic identity for an independent Slot 1 (Native CLI Tooling) bank
+/// chained onto an optional Slot 0 `parent_bank_id`.
+pub fn compute_slot1_bank_identity(
+    model: &str,
+    parent_bank_id: Option<&str>,
+    tool_bank_digest: Option<&str>,
+    tool_bank_text: &str,
+) -> Option<(String, String)> {
+    let trimmed = tool_bank_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"slot1-v1\0");
+    h.update(model.as_bytes());
+    h.update(b"\0");
+    if let Some(pid) = parent_bank_id {
+        h.update(pid.as_bytes());
+    }
+    h.update(b"\0");
+    if let Some(d) = tool_bank_digest.map(str::trim).filter(|s| !s.is_empty()) {
+        h.update(d.as_bytes());
+    } else {
+        h.update(trimmed.as_bytes());
+    }
+    let digest = hex::encode(h.finalize());
+    Some((format!("aimee-slot1-{}", &digest[..20]), digest))
+}
+
+/// Prepare/reuse true independent chained Slot 0 (persona) and Slot 1 (native tools
+/// via `parent_bank_id`) banks on Smoothinfer, returning `(slot0_id, slot1_id)`.
+pub fn sync_three_slot_banks_with_smoothinfer(
+    http: &Client,
+    smoothinfer_url: &str,
+    state: &Mutex<BankState>,
+    model: &str,
+    primitive: &Primitive,
+) -> Result<(Option<String>, Option<String>)> {
+    let slot0_id = if let Some(instr) = primitive.instructions.as_deref()
+        && let Some((bank_id, revision)) = compute_slot0_bank_identity(model, instr)
+    {
+        Some(ensure_bank_prepared(
+            http,
+            smoothinfer_url,
+            state,
+            model,
+            BankPrepareSpec {
+                bank_id,
+                revision,
+                text: instr.trim().to_string(),
+                slot: Some(0),
+                parent_bank_id: None,
+                log_label: "Smoothinfer slot0 (persona) bank",
+            },
+        )?)
+    } else {
+        None
+    };
+
+    let slot1_id = if let Some(tools) = primitive.tool_bank.as_deref()
+        && let Some((bank_id, revision)) = compute_slot1_bank_identity(
+            model,
+            slot0_id.as_deref(),
+            primitive.tool_bank_digest.as_deref(),
+            tools,
+        ) {
+        let prepared = ensure_bank_prepared(
+            http,
+            smoothinfer_url,
+            state,
+            model,
+            BankPrepareSpec {
+                bank_id: bank_id.clone(),
+                revision: revision.clone(),
+                text: tools.trim().to_string(),
+                slot: Some(1),
+                parent_bank_id: slot0_id.clone(),
+                log_label: "Smoothinfer slot1 (native tools) bank",
+            },
+        );
+        match prepared {
+            Ok(id) => Some(id),
+            Err(err) if slot0_id.is_some() => {
+                // If Slot 0 was evicted upstream within TTL, invalidate Slot 0 and re-chain once.
+                if let Some(ref s0) = slot0_id {
+                    state.lock().unwrap_or_else(|e| e.into_inner()).remove(model, s0);
+                }
+                let instr = primitive.instructions.as_deref().unwrap_or("");
+                let (s0_id, s0_rev) =
+                    compute_slot0_bank_identity(model, instr).ok_or(err)?;
+                let rewarmed_s0 = ensure_bank_prepared(
+                    http,
+                    smoothinfer_url,
+                    state,
+                    model,
+                    BankPrepareSpec {
+                        bank_id: s0_id,
+                        revision: s0_rev,
+                        text: instr.trim().to_string(),
+                        slot: Some(0),
+                        parent_bank_id: None,
+                        log_label: "Smoothinfer slot0 (persona) re-warm",
+                    },
+                )?;
+                Some(ensure_bank_prepared(
+                    http,
+                    smoothinfer_url,
+                    state,
+                    model,
+                    BankPrepareSpec {
+                        bank_id,
+                        revision,
+                        text: tools.trim().to_string(),
+                        slot: Some(1),
+                        parent_bank_id: Some(rewarmed_s0),
+                        log_label: "Smoothinfer slot1 (native tools) bank",
+                    },
+                )?)
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    Ok((slot0_id, slot1_id))
+}
+
+struct SmoothinferBridgeBackend {
+    opts: SmoothinferServeOptions,
+    state: Mutex<BankState>,
+}
+
+impl BridgeBackend for SmoothinferBridgeBackend {
+    fn display_name(&self) -> &str {
+        "Smoothinfer"
+    }
+
+    fn upstream_url(&self) -> &str {
+        &self.opts.smoothinfer_url
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        self.opts.default_model.as_deref()
+    }
+
+    fn attached_bank_tokens(&self, model: &str, body: &Value) -> u64 {
+        let Some(bank_id) = body.get("native_bank_id").and_then(Value::as_str) else {
+            return 0;
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tokens_for(model, bank_id)
+    }
+
+    fn prepare_and_attach(
+        &self,
+        http: &Client,
+        model: &str,
+        primitive: &Primitive,
+        body: &mut Value,
+    ) -> Result<()> {
+        let (slot0_id, slot1_id) = sync_three_slot_banks_with_smoothinfer(
+            http,
+            self.opts.smoothinfer_url.trim_end_matches('/'),
+            &self.state,
+            model,
+            primitive,
+        )?;
+        let slot2_memory = format_dynamic_memory_text(primitive);
+
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(active_id) = slot1_id.as_ref().or(slot0_id.as_ref()) {
+                obj.insert("native_bank_id".to_string(), Value::String(active_id.clone()));
+            }
+            if slot0_id.is_some() || slot1_id.is_some() || !slot2_memory.is_empty() {
+                let mut slots_obj = serde_json::Map::new();
+                if let Some(s0) = slot0_id {
+                    slots_obj.insert("slot0_bank_id".to_string(), Value::String(s0));
+                }
+                if let Some(s1) = slot1_id {
+                    slots_obj.insert("slot1_bank_id".to_string(), Value::String(s1));
+                }
+                if !slot2_memory.is_empty() {
+                    // Deliver Slot 2 out-of-prompt directly to Smoothinfer's engine memory channel
+                    // (leaving client `messages` 100% untouched while preserving KV + GDN checkpoints!).
+                    slots_obj.insert("slot2_memory".to_string(), Value::String(slot2_memory));
+                }
+                obj.insert("native_slots".to_string(), Value::Object(slots_obj));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Serve an OpenAI-compatible HTTP bridge in front of Smoothinfer backed by Aimee native memory.
+pub fn serve_smoothinfer(connection: Config, opts: SmoothinferServeOptions) -> Result<()> {
+    let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
+    let listen = opts.listen.clone();
+    serve_bridge(
+        &listen,
+        connection,
+        policy,
+        SmoothinferBridgeBackend {
             opts,
             state: Mutex::new(BankState::default()),
         },
@@ -898,5 +1212,67 @@ mod tests {
         let st = mock.lock().unwrap();
         assert_eq!(st.list_gets, 1);
         assert_eq!(st.prepares.len(), 3);
+    }
+
+    #[test]
+    fn smoothinfer_engine_validates_and_prepares_native_bank() {
+        let valid = SmoothinferEngine::new(SmoothinferServeOptions {
+            listen: "127.0.0.1:8001".into(),
+            smoothinfer_url: "http://127.0.0.1:8080".into(),
+            default_model: Some("qwen4-35b-a3b".into()),
+            limit_tokens: 6144,
+            store: "all".into(),
+            native_tools: true,
+            native_budget_tokens: 16384,
+        });
+        assert_eq!(valid.name(), "smoothinfer");
+        assert!(valid.validate().is_ok());
+
+        let invalid = SmoothinferEngine::new(SmoothinferServeOptions {
+            listen: "127.0.0.1:8001".into(),
+            smoothinfer_url: "  ".into(),
+            default_model: None,
+            limit_tokens: 6144,
+            store: "all".into(),
+            native_tools: false,
+            native_budget_tokens: 16384,
+        });
+        assert!(invalid.validate().is_err());
+
+        let (url, mock) = spawn_mock_radiance();
+        let backend = SmoothinferBridgeBackend {
+            opts: SmoothinferServeOptions {
+                listen: "127.0.0.1:8001".into(),
+                smoothinfer_url: url,
+                default_model: Some("qwen4-35b-a3b".into()),
+                limit_tokens: 6144,
+                store: "all".into(),
+                native_tools: true,
+                native_budget_tokens: 16384,
+            },
+            state: Mutex::new(BankState::default()),
+        };
+        let mut prim = sample_primitive("1");
+        prim.instructions = Some("<aimee-persona>Systems engineer</aimee-persona>".into());
+        prim.tool_bank = Some("# Aimee Native CLI Tool\n- index find".into());
+        prim.tool_bank_digest = Some("sha256:tools-v1".into());
+        let mut body = json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "Check status"}]
+        });
+        backend
+            .prepare_and_attach(&Client::new(), "qwen4-35b-a3b", &prim, &mut body)
+            .unwrap();
+        let slots = body["native_slots"].as_object().expect("native_slots present");
+        let s0 = slots["slot0_bank_id"].as_str().unwrap();
+        let s1 = slots["slot1_bank_id"].as_str().unwrap();
+        let s2 = slots["slot2_memory"].as_str().unwrap();
+        assert!(s0.starts_with("aimee-slot0-"));
+        assert!(s1.starts_with("aimee-slot1-"));
+        assert_eq!(body["native_bank_id"].as_str(), Some(s1));
+        assert!(s2.contains("ORION-7742"));
+        // Client messages remain 100% untouched (Slot 2 is out-of-prompt!).
+        assert_eq!(body["messages"][0]["content"].as_str(), Some("Check status"));
+        assert_eq!(mock.lock().unwrap().prepares.len(), 2);
     }
 }
