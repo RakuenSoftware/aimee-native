@@ -7,6 +7,10 @@
 //! when the authority is unreachable), upstream forwarding, and SSE streaming
 //! so individual engines only implement their bank-sync hook.
 
+use super::ingest::{
+    ConversationIngestor, IngestTelemetry, IngestTurn, IngestTurnContext, SseContentAccumulator,
+    extract_assistant_reply_from_completion,
+};
 use super::sse_stream::{
     ChannelReader, consume_sse_hop, finish_sse_stream, post_json_cancellable, send_sse_done,
 };
@@ -121,9 +125,12 @@ struct AimeeHeaders {
     project: Option<String>,
     workspace: Option<String>,
     cwd: Option<String>,
+    session_id: Option<String>,
     native_tools: bool,
     native_budget: u32,
     refresh_tools: bool,
+    ingest_conversations: bool,
+    explicit_skip_ingest: bool,
 }
 
 impl AimeeHeaders {
@@ -134,9 +141,12 @@ impl AimeeHeaders {
             project: None,
             workspace: None,
             cwd: None,
+            session_id: None,
             native_tools: policy.native_tools,
             native_budget: policy.native_budget_tokens,
             refresh_tools: false,
+            ingest_conversations: policy.ingest_conversations,
+            explicit_skip_ingest: false,
         };
         for h in req.headers() {
             let val = h.value.as_str().trim();
@@ -150,10 +160,28 @@ impl AimeeHeaders {
                 parsed.workspace = Some(val.to_string());
             } else if h.field.equiv("X-Aimee-Cwd") && !val.is_empty() {
                 parsed.cwd = Some(val.to_string());
+            } else if (h.field.equiv("X-Aimee-Session") || h.field.equiv("X-SmoothLLM-Session"))
+                && !val.is_empty()
+                && parsed.session_id.is_none()
+            {
+                parsed.session_id = Some(val.to_string());
             } else if h.field.equiv("X-Aimee-Native-Tools") {
                 parsed.native_tools = matches!(val, "1" | "true" | "yes" | "on");
             } else if h.field.equiv("X-Aimee-Refresh-Tools") {
                 parsed.refresh_tools = matches!(val, "1" | "true" | "yes" | "on");
+            } else if h.field.equiv("X-Aimee-Ingest") {
+                let lower = val.to_ascii_lowercase();
+                if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
+                    parsed.ingest_conversations = false;
+                    parsed.explicit_skip_ingest = true;
+                } else if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+                    parsed.ingest_conversations = true;
+                }
+            } else if (h.field.equiv("X-SmoothLLM-Skip-Ingest") || h.field.equiv("X-Aimee-Internal"))
+                && matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            {
+                parsed.ingest_conversations = false;
+                parsed.explicit_skip_ingest = true;
             } else if h.field.equiv("X-Aimee-Native-Budget")
                 && let Ok(n) = val.parse::<u32>()
                 && n >= 512
@@ -443,6 +471,8 @@ fn json_context_overflow_error(msg: &str) -> Response<std::io::Cursor<Vec<u8>>> 
 struct BridgeState {
     read_cache: Arc<ReadResultCache>,
     telemetry: Arc<NativeToolsTelemetry>,
+    ingest_telemetry: Arc<IngestTelemetry>,
+    ingestor: Option<Arc<ConversationIngestor>>,
     static_cache: Arc<StaticBankFallbackCache>,
     model_max_len: Mutex<HashMap<String, u64>>,
 }
@@ -452,9 +482,20 @@ impl BridgeState {
         Self {
             read_cache: Arc::new(ReadResultCache::new(Duration::from_secs(15), 128)),
             telemetry: Arc::new(NativeToolsTelemetry::default()),
+            ingest_telemetry: Arc::new(IngestTelemetry::default()),
+            ingestor: None,
             static_cache: Arc::new(StaticBankFallbackCache::default()),
             model_max_len: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn with_conn(conn: Arc<Config>) -> Self {
+        let mut st = Self::new();
+        st.ingestor = Some(Arc::new(ConversationIngestor::spawn(
+            conn,
+            st.ingest_telemetry.clone(),
+        )));
+        st
     }
 
     fn remember_model_max_len(&self, model: &str, max_model_len: u64) {
@@ -493,14 +534,15 @@ pub fn serve_bridge<B: BridgeBackend>(
     let conn = Arc::new(connection);
     let policy = Arc::new(policy);
     let backend = Arc::new(backend);
-    let state = Arc::new(BridgeState::new());
+    let state = Arc::new(BridgeState::with_conn(conn.clone()));
 
     eprintln!(
-        "Aimee Native ({}): listening on http://{} -> {} (store={})",
+        "Aimee Native ({}): listening on http://{} -> {} (store={}, ingest={})",
         backend.display_name(),
         listen,
         backend.upstream_url(),
-        policy.store
+        policy.store,
+        policy.ingest_conversations
     );
 
     for request in server.incoming_requests() {
@@ -960,9 +1002,19 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
     let path = req.url().to_string();
 
     if *req.method() == Method::Get && path == "/v1/native/telemetry" {
-        let snap = state
+        let mut snap = state
             .map(|s| s.telemetry.snapshot())
             .unwrap_or_else(|| NativeToolsTelemetry::default().snapshot());
+        let ingest_snap = state
+            .map(|s| s.ingest_telemetry.snapshot())
+            .unwrap_or_else(|| IngestTelemetry::default().snapshot());
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("conversation_ingest".into(), ingest_snap);
+            obj.insert(
+                "ingest_conversations_enabled".into(),
+                Value::Bool(policy.ingest_conversations),
+            );
+        }
         let bytes = serde_json::to_vec(&snap).unwrap_or_default();
         let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
         req.respond(
@@ -1036,6 +1088,29 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             project: headers.project.as_deref(),
             workspace: headers.workspace.as_deref(),
             cwd: headers.cwd.as_deref(),
+        };
+        // Snapshot client-supplied messages *before* native-bank / tool-bank
+        // attachment so injected memory preambles are never echoed back into Aimee.
+        let ingest_ctx = if headers.ingest_conversations && !skip_injection {
+            state.and_then(|s| s.ingestor.as_ref()).map(|_| IngestTurnContext {
+                session_id: headers.session_id.clone(),
+                model: model.clone(),
+                messages: body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                project: headers.project.clone(),
+                workspace: headers.workspace.clone(),
+                cwd: headers.cwd.clone(),
+            })
+        } else {
+            if (policy.ingest_conversations || headers.explicit_skip_ingest)
+                && let Some(st) = state
+            {
+                st.ingest_telemetry.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            None
         };
 
         let mut primitive = if skip_injection {
@@ -1120,6 +1195,7 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 headers.project,
                 headers.workspace,
                 headers.cwd,
+                ingest_ctx,
             );
         }
 
@@ -1139,18 +1215,36 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
             let (tx, rx) = mpsc::channel::<Vec<u8>>();
             let mut body_reader = upstream.body;
             let cancel_bg = cancel.clone();
+            let ingestor_bg = ingest_ctx
+                .as_ref()
+                .and_then(|_| state.and_then(|s| s.ingestor.clone()));
             std::thread::spawn(move || {
+                let mut acc = ingest_ctx.as_ref().map(|_| SseContentAccumulator::default());
                 let mut buf = [0u8; 4096];
                 while !cancel_bg.load(Ordering::Acquire) {
                     match body_reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            if let Some(ref mut a) = acc {
+                                a.push_chunk(&buf[..n]);
+                            }
                             if tx.send(buf[..n].to_vec()).is_err() {
                                 cancel_bg.store(true, Ordering::Release);
                                 break;
                             }
                         }
                         Err(_) => break,
+                    }
+                }
+                if !cancel_bg.load(Ordering::Acquire)
+                    && let (Some(ctx), Some(ing), Some(a)) = (ingest_ctx, ingestor_bg, acc)
+                {
+                    let reply = a.finish();
+                    if !reply.is_empty() {
+                        ing.enqueue(IngestTurn {
+                            ctx,
+                            assistant_reply: reply,
+                        });
                     }
                 }
             });
@@ -1162,6 +1256,25 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 None,
             );
             req.respond(response)?;
+            return Ok(());
+        }
+        if status == 200
+            && let (Some(ctx), Some(ing)) =
+                (ingest_ctx, state.and_then(|s| s.ingestor.clone()))
+        {
+            let bytes = upstream.read_all_bytes()?;
+            let response = Response::from_data(bytes.clone())
+                .with_status_code(StatusCode(status))
+                .with_header(header);
+            req.respond(response)?;
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(reply) = extract_assistant_reply_from_completion(&parsed)
+            {
+                ing.enqueue(IngestTurn {
+                    ctx,
+                    assistant_reply: reply,
+                });
+            }
             return Ok(());
         }
         let response = Response::new(StatusCode(status), vec![header], upstream.body, None, None);
@@ -1394,6 +1507,7 @@ fn run_hybrid_cli_loop(
     project: Option<String>,
     workspace: Option<String>,
     cwd: Option<String>,
+    ingest_ctx: Option<IngestTurnContext>,
 ) -> Result<()> {
     if let Some(ref s) = state {
         s.telemetry.turns_total.fetch_add(1, Ordering::Relaxed);
@@ -1459,6 +1573,17 @@ fn run_hybrid_cli_loop(
                         HopAction::Finish => {
                             if !cancel_bg.load(Ordering::Acquire) {
                                 finish_sse_stream(&tx, &outcome, &mut emitted_role);
+                                if let (Some(ctx), Some(ing)) = (
+                                    ingest_ctx.as_ref(),
+                                    state.as_deref().and_then(|s| s.ingestor.as_ref()),
+                                ) && let Some(reply) =
+                                    extract_assistant_reply_from_completion(&outcome.completion)
+                                {
+                                    ing.enqueue(IngestTurn {
+                                        ctx: ctx.clone(),
+                                        assistant_reply: reply,
+                                    });
+                                }
                             }
                             return;
                         }
@@ -1525,6 +1650,16 @@ fn run_hybrid_cli_loop(
             ),
             HopAction::Finish
         ) {
+            if let (Some(ctx), Some(ing)) = (
+                ingest_ctx,
+                state.as_deref().and_then(|s| s.ingestor.as_ref()),
+            ) && let Some(reply) = extract_assistant_reply_from_completion(&resp_json)
+            {
+                ing.enqueue(IngestTurn {
+                    ctx,
+                    assistant_reply: reply,
+                });
+            }
             return respond_completion_or_sse(req, status, bytes, Some(&resp_json), true);
         }
         if let Some(obj) = body.as_object_mut() {
@@ -1566,6 +1701,16 @@ fn run_hybrid_cli_loop(
             ),
             HopAction::Finish
         ) {
+            if let (Some(ctx), Some(ing)) = (
+                ingest_ctx,
+                state.as_deref().and_then(|s| s.ingestor.as_ref()),
+            ) && let Some(reply) = extract_assistant_reply_from_completion(&resp_json)
+            {
+                ing.enqueue(IngestTurn {
+                    ctx,
+                    assistant_reply: reply,
+                });
+            }
             return respond_completion_or_sse(req, status, bytes, Some(&resp_json), as_sse);
         }
     }
@@ -2139,6 +2284,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 );
             }
         });
@@ -2398,5 +2544,155 @@ mod tests {
             .is_ok()
         );
         assert_eq!(tokenize_hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn bridge_ingests_json_and_sse_turns_and_honors_skip_header() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}", upstream.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for mut req in upstream.incoming_requests().take(3) {
+                let mut raw = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut raw);
+                let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                if is_stream {
+                    let sse = concat!(
+                        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Streamed \"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"reply!\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let hdr = Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap();
+                    let _ = req.respond(Response::from_string(sse).with_header(hdr));
+                } else {
+                    let reply = json!({
+                        "id": "j1",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "JSON reply!"}, "finish_reason": "stop"}]
+                    });
+                    let hdr = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                    let _ = req.respond(Response::from_string(reply.to_string()).with_header(hdr));
+                }
+            }
+        });
+
+        let ingested: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ingested_bg = ingested.clone();
+        let mut st = BridgeState::new();
+        st.ingestor = Some(Arc::new(ConversationIngestor::spawn_with_sink(
+            Arc::new(move |path: &str, payload: &Value| {
+                ingested_bg
+                    .lock()
+                    .unwrap()
+                    .push((path.to_string(), payload.clone()));
+                Ok(())
+            }),
+            st.ingest_telemetry.clone(),
+        )));
+        let state = Arc::new(st);
+
+        let bridge = Server::http("127.0.0.1:0").unwrap();
+        let bridge_url = format!("http://{}", bridge.server_addr().to_ip().unwrap());
+        let policy = MemoryPolicy::new("all", 1024)
+            .unwrap()
+            .with_ingest_conversations(true);
+        let conn = Config {
+            schema: 1,
+            endpoint: "https://127.0.0.1:1".into(),
+            token_file: PathBuf::from("/nonexistent-token"),
+            ca_file: None,
+            client_identity: None,
+            connect_address: None,
+            thinclient_home: None,
+            memory_root: PathBuf::from("/tmp"),
+        };
+        let backend = TestBackend {
+            upstream: upstream_url,
+            attached: Arc::new(AtomicBool::new(false)),
+        };
+        let state_srv = state.clone();
+        std::thread::spawn(move || {
+            let http = Client::new();
+            for req in bridge.incoming_requests().take(4) {
+                let _ = handle_bridge_request_with_state(
+                    req,
+                    &http,
+                    &conn,
+                    &policy,
+                    &backend,
+                    Some(&state_srv),
+                );
+            }
+        });
+
+        let client = Client::new();
+        // 1. Non-streaming JSON turn -> ingested
+        let r1 = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .header("X-Aimee-Session", "sess-json-1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "Hello via JSON on 8001"}]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+        assert!(r1.text().unwrap().contains("JSON reply!"));
+
+        // 2. Streaming SSE turn -> client gets raw SSE + ingested asynchronously
+        let r2 = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .header("X-SmoothLLM-Session", "sess-sse-2")
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "stream": true,
+                "messages": [{"role": "user", "content": "Hello via SSE on 8001"}]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+        let sse_text = r2.text().unwrap();
+        assert!(sse_text.contains("Streamed ") && sse_text.contains("reply!"));
+
+        // 3. Explicit skip header -> NOT ingested
+        let r3 = client
+            .post(format!("{bridge_url}/v1/chat/completions"))
+            .header("X-Aimee-Ingest", "off")
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "Internal synthesis prompt"}]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(r3.status(), 200);
+
+        // Wait for async worker to finish draining the 2 ingested turns (4 POSTs).
+        for _ in 0..50 {
+            if ingested.lock().unwrap().len() >= 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 4. Telemetry endpoint reports live conversation_ingest metrics.
+        let tel: Value = client
+            .get(format!("{bridge_url}/v1/native/telemetry"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(tel["ingest_conversations_enabled"], true);
+        assert_eq!(tel["conversation_ingest"]["turns_enqueued"], 2);
+        assert_eq!(tel["conversation_ingest"]["transcripts_ok"], 2);
+        assert_eq!(tel["conversation_ingest"]["memories_ok"], 2);
+        assert_eq!(tel["conversation_ingest"]["skipped"], 1);
+
+        let recorded = ingested.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0, "/v1/sessions/record_transcript");
+        assert_eq!(recorded[0].1["session_id"], "sess-json-1");
+        assert_eq!(recorded[0].1["messages"][1]["content"], "JSON reply!");
+        assert_eq!(recorded[2].0, "/v1/sessions/record_transcript");
+        assert_eq!(recorded[2].1["session_id"], "sess-sse-2");
+        assert_eq!(recorded[2].1["messages"][1]["content"], "Streamed reply!");
     }
 }

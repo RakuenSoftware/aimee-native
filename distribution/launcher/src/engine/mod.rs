@@ -5,6 +5,7 @@
 //! fallback, task-hint extraction, and memory-policy validation logic.
 
 pub mod http_bridge;
+pub mod ingest;
 pub mod llamacpp;
 pub mod prefix_cache;
 pub mod radiance;
@@ -61,6 +62,9 @@ pub struct MemoryPolicy {
     /// Configurable combined `aimee-native` ceiling across all native slots
     /// (default 16,384; separate from the LLM's own conversation context window).
     pub native_budget_tokens: u32,
+    /// Asynchronously ingest completed `:8001` conversations into Aimee
+    /// (`POST /v1/sessions/record_transcript` + `POST /v1/memory/store`).
+    pub ingest_conversations: bool,
 }
 
 impl MemoryPolicy {
@@ -70,6 +74,7 @@ impl MemoryPolicy {
             limit_tokens,
             native_tools: false,
             native_budget_tokens: crate::native_tools::DEFAULT_NATIVE_BUDGET_TOKENS,
+            ingest_conversations: false,
         };
         policy.validate()?;
         Ok(policy)
@@ -84,6 +89,11 @@ impl MemoryPolicy {
         };
         self.validate()?;
         Ok(self)
+    }
+
+    pub fn with_ingest_conversations(mut self, enabled: bool) -> Self {
+        self.ingest_conversations = enabled;
+        self
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -132,12 +142,26 @@ pub struct CommonBridgeArgs {
     /// Combined aimee-native token ceiling across all native slots (default 16384).
     #[arg(long, default_value_t = 16384)]
     pub native_budget_tokens: u32,
+    /// Asynchronously ingest completed conversations through this bridge into Aimee.
+    #[arg(long, default_value_t = false)]
+    pub ingest_conversations: bool,
+}
+
+/// Resolve conversation ingestion flag from CLI flag or `AIMEE_NATIVE_INGEST_CONVERSATIONS`.
+pub fn resolve_ingest_conversations(cli_flag: bool) -> bool {
+    if cli_flag {
+        return true;
+    }
+    std::env::var("AIMEE_NATIVE_INGEST_CONVERSATIONS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 impl CommonBridgeArgs {
     pub fn policy(&self) -> Result<MemoryPolicy> {
-        MemoryPolicy::new(self.store.clone(), self.limit_tokens)?
-            .with_native_tools(self.native_tools, self.native_budget_tokens)
+        Ok(MemoryPolicy::new(self.store.clone(), self.limit_tokens)?
+            .with_native_tools(self.native_tools, self.native_budget_tokens)?
+            .with_ingest_conversations(resolve_ingest_conversations(self.ingest_conversations)))
     }
 
     pub fn validate_bridge(&self, upstream_url: &str, display_name: &str) -> Result<MemoryPolicy> {

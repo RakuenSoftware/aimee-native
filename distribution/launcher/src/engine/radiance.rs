@@ -32,6 +32,7 @@ pub struct RadianceServeOptions {
     pub store: String,
     pub native_tools: bool,
     pub native_budget_tokens: u32,
+    pub ingest_conversations: bool,
 }
 
 /// Radiance backend implementing the shared [`InferenceEngine`] interface.
@@ -55,13 +56,15 @@ impl RadianceEngine {
                 store: args.common.store,
                 native_tools: args.common.native_tools,
                 native_budget_tokens: args.common.native_budget_tokens,
+                ingest_conversations: super::resolve_ingest_conversations(args.common.ingest_conversations),
             },
         }
     }
 
     fn policy(&self) -> Result<MemoryPolicy> {
-        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
-            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
+        Ok(MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)?
+            .with_ingest_conversations(self.options.ingest_conversations))
     }
 }
 
@@ -447,7 +450,8 @@ impl BridgeBackend for RadianceBridgeBackend {
 /// Serve an OpenAI-compatible HTTP bridge in front of Radiance backed by Aimee native memory.
 pub fn serve_radiance(connection: Config, opts: RadianceServeOptions) -> Result<()> {
     let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
-        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?
+        .with_ingest_conversations(opts.ingest_conversations);
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
@@ -469,6 +473,7 @@ pub struct SmoothinferServeOptions {
     pub store: String,
     pub native_tools: bool,
     pub native_budget_tokens: u32,
+    pub ingest_conversations: bool,
 }
 
 /// Smoothinfer heterogeneous engine backend implementing [`InferenceEngine`].
@@ -494,13 +499,15 @@ impl SmoothinferEngine {
                 store: args.common.store,
                 native_tools: args.common.native_tools,
                 native_budget_tokens: args.common.native_budget_tokens,
+                ingest_conversations: super::resolve_ingest_conversations(args.common.ingest_conversations),
             },
         }
     }
 
     fn policy(&self) -> Result<MemoryPolicy> {
-        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
-            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
+        Ok(MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)?
+            .with_ingest_conversations(self.options.ingest_conversations))
     }
 }
 
@@ -741,7 +748,8 @@ impl BridgeBackend for SmoothinferBridgeBackend {
 /// Serve an OpenAI-compatible HTTP bridge in front of Smoothinfer backed by Aimee native memory.
 pub fn serve_smoothinfer(connection: Config, opts: SmoothinferServeOptions) -> Result<()> {
     let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
-        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?
+        .with_ingest_conversations(opts.ingest_conversations);
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
@@ -1045,6 +1053,7 @@ mod tests {
             store: "all".into(),
             native_tools: true,
             native_budget_tokens: 16384,
+            ingest_conversations: false,
         });
         assert_eq!(valid.name(), "radiance");
         assert!(valid.validate().is_ok());
@@ -1057,6 +1066,7 @@ mod tests {
             store: "all".into(),
             native_tools: false,
             native_budget_tokens: 16384,
+            ingest_conversations: false,
         });
         assert!(invalid.validate().is_err());
     }
@@ -1224,6 +1234,7 @@ mod tests {
             store: "all".into(),
             native_tools: true,
             native_budget_tokens: 16384,
+            ingest_conversations: true,
         });
         assert_eq!(valid.name(), "smoothinfer");
         assert!(valid.validate().is_ok());
@@ -1236,6 +1247,7 @@ mod tests {
             store: "all".into(),
             native_tools: false,
             native_budget_tokens: 16384,
+            ingest_conversations: false,
         });
         assert!(invalid.validate().is_err());
 
@@ -1249,6 +1261,7 @@ mod tests {
                 store: "all".into(),
                 native_tools: true,
                 native_budget_tokens: 16384,
+                ingest_conversations: false,
             },
             state: Mutex::new(BankState::default()),
         };
