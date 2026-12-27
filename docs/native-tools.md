@@ -163,7 +163,7 @@ flowchart LR
 Gating prefetch on `project`, `workspace`, or `cwd` avoids sending unscoped
 index calls that Aimee would reject with HTTP **502**.
 
-## Five supported model tool dialects
+## Six supported model tool dialects
 
 `detect_dialect` selects the rendering, raw-output parser, grammar trigger,
 stop token, and thought-block pruner from the model ID:
@@ -174,6 +174,7 @@ stop token, and thought-block pruner from the model ID:
 | **`Gemma4`** | `*gemma4*`, `*gemma-4*`, `*gemma*` | `<\|tool_call>call:aimee_cli{command:"CMD",args:[...]}<tool_call\|>` | `<\|tool_call>` | `<tool_call\|>` | `<\|channel>thought...<channel\|>` |
 | **`MuseAtem`** | `*muse*`, `*glimmer*`, `*atem*` | `<atem:function_calls><atem:invoke name="aimee_cli"><atem:parameter name="command">CMD</atem:parameter><atem:parameter name="args">[...]</atem:parameter></atem:invoke></atem:function_calls>` | `<atem:function_calls>` | `</atem:function_calls>` | `<\|start\|>assistant to=self<\|message\|>...<\|eom\|>` and `to=self<\|message\|>...<\|eom\|>` |
 | **`MistralTekken`** | `*nemochonk*`, `*mistral*`, `*tekken*` | `[TOOL_CALLS]aimee_cli[ARGS]{"command":"CMD","args":[...]}` | `[TOOL_CALLS]` | `</s>` | `[THINK]...[/THINK]` |
+| **`Inkling2`** | `*inkling*` | `<\|message_model\|>aimee_cli<\|content_invoke_tool_json\|>{"name":"aimee_cli","args":{"command":"CMD","args":[...]}}<\|end_message\|>` | `<\|content_invoke_tool_json\|>` | `<\|end_message\|>` | `<\|message_model\|><\|content_thinking\|>...<\|end_message\|>` and `<\|content_thinking\|>...<\|end_message\|>` |
 | **`GenericJson`** | All other model names | `{"command":"CMD","args":[...]}` | `<tool_call>` | none | `<think>...</think>` |
 
 Every raw parser tolerates stop-token-stripped outputs (for example Qwen4

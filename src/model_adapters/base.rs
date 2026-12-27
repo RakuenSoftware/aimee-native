@@ -64,6 +64,18 @@ pub enum LayerSchedule {
         pattern: &'static str,
         recurrent: RecurrentSpec,
     },
+    /// Looped sliding + full attention transformer (e.g. Inkling 2 Mini), where
+    /// physical layers `core_start..core_end` execute `num_passes` times with
+    /// distinct logical KV layers per pass.
+    LoopedSlidingAndFull {
+        period: u64,
+        sliding_window: u64,
+        core_start: u64,
+        core_end: u64,
+        num_passes: u64,
+        gate_rank: u64,
+        sconv_kernel_size: u64,
+    },
 }
 
 /// Rotary position embedding contract.
@@ -92,6 +104,13 @@ pub enum RopeSpec {
     NoPe {
         rope_theta: f64,
     },
+    /// Relative position bias + log-attention scaling (e.g. Inkling 2 Mini).
+    RelativeLogScaling {
+        d_rel: u64,
+        rel_extent: u64,
+        log_scaling_n_floor: u64,
+        log_scaling_alpha: f64,
+    },
 }
 
 /// Mixture-of-Experts validation constraints.
@@ -105,6 +124,12 @@ pub enum MoeSpec {
     ExpertsOnly { num_experts: u64 },
     /// Config must set `moe.num_experts == n` (Mistral `params.json`) or top-level `num_experts == n`.
     NestedMoe { num_experts: u64 },
+    /// Config must set `n_routed_experts`, `num_experts_per_tok`, and `n_shared_experts` (e.g. Inkling 2 Mini).
+    RoutedMoe {
+        num_experts: u64,
+        num_experts_per_tok: u64,
+        num_shared_experts: u64,
+    },
     /// No MoE config constraints (dense model without `enable_moe_block`).
     None,
 }
@@ -167,7 +192,9 @@ impl ModelSpec {
             LayerSchedule::SlidingAndFull { period, .. }
             | LayerSchedule::SlidingAndFullUniform { period, .. }
             | LayerSchedule::LinearAndFull { period, .. } => period as usize,
-            LayerSchedule::HybridPattern { .. } => return None,
+            LayerSchedule::HybridPattern { .. } | LayerSchedule::LoopedSlidingAndFull { .. } => {
+                return None;
+            }
         };
         let layers = self.num_hidden_layers as usize;
         let unshared = layers.checked_sub(num_kv_shared_layers as usize)?;
@@ -231,6 +258,27 @@ impl ModelSpec {
                     .as_u64()
                     .or_else(|| c["num_experts"].as_u64());
                 ensure!(actual == Some(num_experts), "{}: num_experts mismatch", self.id);
+            }
+            MoeSpec::RoutedMoe {
+                num_experts,
+                num_experts_per_tok,
+                num_shared_experts,
+            } => {
+                ensure!(
+                    c["n_routed_experts"].as_u64() == Some(num_experts),
+                    "{}: n_routed_experts mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["num_experts_per_tok"].as_u64() == Some(num_experts_per_tok),
+                    "{}: num_experts_per_tok mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["n_shared_experts"].as_u64() == Some(num_shared_experts),
+                    "{}: n_shared_experts mismatch",
+                    self.id
+                );
             }
             MoeSpec::None => {}
         }
@@ -373,6 +421,52 @@ impl ModelSpec {
                     ensure!(actual == Some(expected), "{}: {gdp_key} mismatch", self.id);
                 }
             }
+            LayerSchedule::LoopedSlidingAndFull {
+                period,
+                sliding_window,
+                core_start,
+                core_end,
+                num_passes,
+                gate_rank,
+                sconv_kernel_size,
+            } => {
+                ensure!(
+                    c["sliding_window_size"].as_u64() == Some(sliding_window),
+                    "{}: sliding_window_size mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["swa_head_dim"].as_u64() == Some(self.head_dim)
+                        && c["swa_num_attention_heads"].as_u64() == Some(self.num_attention_heads)
+                        && c["swa_num_key_value_heads"].as_u64() == Some(self.num_key_value_heads)
+                        && c["sconv_kernel_size"].as_u64() == Some(sconv_kernel_size),
+                    "{}: swa/sconv geometry mismatch",
+                    self.id
+                );
+                let local_ids = c["local_layer_ids"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("{}: missing local_layer_ids", self.id))?;
+                let expected_local: Vec<u64> = (0..self.num_hidden_layers)
+                    .filter(|i| i % period != period - 1)
+                    .collect();
+                let actual_local: Option<Vec<u64>> =
+                    local_ids.iter().map(|v| v.as_u64()).collect();
+                ensure!(
+                    actual_local.as_deref() == Some(expected_local.as_slice()),
+                    "{}: local_layer_ids mismatch",
+                    self.id
+                );
+                let lc = &c["loop_config"];
+                ensure!(
+                    lc["core_start"].as_u64() == Some(core_start)
+                        && lc["core_end"].as_u64() == Some(core_end)
+                        && lc["num_passes"].as_u64() == Some(num_passes)
+                        && lc["gate_rank"].as_u64() == Some(gate_rank)
+                        && lc["is_varloop"] == false,
+                    "{}: loop_config mismatch",
+                    self.id
+                );
+            }
         }
 
         match self.rope {
@@ -453,15 +547,46 @@ impl ModelSpec {
                     self.id
                 );
             }
+            RopeSpec::RelativeLogScaling {
+                d_rel,
+                rel_extent,
+                log_scaling_n_floor,
+                log_scaling_alpha,
+            } => {
+                ensure!(
+                    c["d_rel"].as_u64() == Some(d_rel)
+                        && c["rel_extent"].as_u64() == Some(rel_extent)
+                        && c["log_scaling_n_floor"].as_u64() == Some(log_scaling_n_floor)
+                        && c["log_scaling_alpha"].as_f64() == Some(log_scaling_alpha),
+                    "{}: position implementation mismatch",
+                    self.id
+                );
+            }
         }
         Ok(())
     }
 
-    fn describe(&self) -> Value {
-        let recurrent = matches!(
+    fn logical_layers(&self) -> u64 {
+        match self.schedule {
+            LayerSchedule::LoopedSlidingAndFull {
+                core_start,
+                core_end,
+                num_passes,
+                ..
+            } => core_start + (core_end - core_start) * num_passes + (self.num_hidden_layers - core_end),
+            _ => self.num_hidden_layers,
+        }
+    }
+
+    fn is_recurrent(&self) -> bool {
+        matches!(
             self.schedule,
             LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
-        );
+        )
+    }
+
+    fn describe(&self) -> Value {
+        let recurrent = self.is_recurrent();
         let (capture_rpc, capture_argument, prefix_renderer) = match self.prefix {
             PrefixProtocol::StockAttention => ("aimee_attention_capture_begin", "text", "stock"),
             PrefixProtocol::ClosedSystemPrefix { .. } => {
@@ -472,11 +597,15 @@ impl ModelSpec {
             "adapter": self.id,
             "positioning": "native-prefix-absolute-v1",
             "recurrent": recurrent,
-            "layers": self.num_hidden_layers,
+            "layers": self.logical_layers(),
             "capture_rpc": capture_rpc,
             "capture_argument": capture_argument,
             "prefix_renderer": prefix_renderer,
         });
+        if let LayerSchedule::LoopedSlidingAndFull { num_passes, .. } = self.schedule {
+            desc["physical_layers"] = json!(self.num_hidden_layers);
+            desc["loop_passes"] = json!(num_passes);
+        }
         if let Some(sources) = self.kv_source_layers() {
             desc["kv_source_layers"] = json!(sources);
         }
@@ -520,6 +649,7 @@ impl ModelSpec {
             LayerSchedule::SlidingAndFull { .. } | LayerSchedule::SlidingAndFullUniform { .. } => {
                 self.num_hidden_layers as usize
             }
+            LayerSchedule::LoopedSlidingAndFull { .. } => self.logical_layers() as usize,
             LayerSchedule::LinearAndFull { period, .. } => {
                 (self.num_hidden_layers / period) as usize
             }
@@ -527,6 +657,7 @@ impl ModelSpec {
                 pattern.bytes().filter(|&b| b == b'*').count()
             }
         };
+        let max_layer = self.logical_layers();
         ensure!(segments.len() == expected_layers * 2, "incomplete {} memory", self.id);
         let mut seen = BTreeSet::new();
         let count = input["positions"]
@@ -544,7 +675,7 @@ impl ModelSpec {
                 .as_bool()
                 .ok_or_else(|| anyhow::anyhow!("invalid segment"))?;
             ensure!(
-                layer < self.num_hidden_layers && seen.insert((layer, value)),
+                layer < max_layer && seen.insert((layer, value)),
                 "duplicate or invalid layer"
             );
             let (expected_heads, expected_width) = match self.schedule {
@@ -562,7 +693,8 @@ impl ModelSpec {
                     let width = if global { global_head_dim } else { self.head_dim };
                     (heads, width)
                 }
-                LayerSchedule::SlidingAndFullUniform { .. } => {
+                LayerSchedule::SlidingAndFullUniform { .. }
+                | LayerSchedule::LoopedSlidingAndFull { .. } => {
                     (self.num_key_value_heads, self.head_dim)
                 }
                 LayerSchedule::LinearAndFull { period, .. } => {
@@ -768,7 +900,7 @@ impl ModelSpec {
             Some("describe") => Ok(self.describe()),
             Some("positions") => self.handle_positions(input),
             Some("segments" | "publish") => self.handle_segments(input),
-            Some("memory_profile") if matches!(self.prefix, PrefixProtocol::StockAttention) => {
+            Some("memory_profile") if !self.is_recurrent() => {
                 self.handle_memory_profile(input)
             }
             Some("render_prefix") => match self.prefix {

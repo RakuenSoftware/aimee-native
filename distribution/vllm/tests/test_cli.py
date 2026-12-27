@@ -126,6 +126,7 @@ class CliTests(unittest.TestCase):
             for adapter in (
                 'gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b',
                 'qwen3-8-27b','qwen4-35b-a3b','muse-glimmer-1.5-30b','nemochonk-nano-95b',
+                'inkling-2-mini',
             ):
                 cfg={'adapter':adapter,'model':'/models/'+adapter,'library':'/lib/native.so',
                      'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024}

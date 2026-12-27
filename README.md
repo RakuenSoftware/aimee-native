@@ -44,7 +44,7 @@ flowchart LR
 
 ## Supported engines and models
 
-**Eight** supported models run across **seven** inference engines through one
+**Nine** supported models run across **seven** inference engines through one
 Rust `InferenceEngine` interface (`distribution/launcher/src/engine/`) and one
 Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
@@ -68,12 +68,13 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 | Qwen4 35B A3B | `qwen4-35b-a3b` | `QwenXml` | Validated on Radiance **2.9.0+**, `llama.cpp`, SGLang, Basalt, Strata | `aimee-qwen4-35b-a3b` (source build) |
 | Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+**, `llama.cpp` | `aimee-muse-glimmer-1-5-30b` (source build) |
 | NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+**, `llama.cpp`, Basalt, Strata | `aimee-nemochonk-nano-95b` (source build) |
+| Inkling 2 Mini | `inkling-2-mini` | `Inkling2` | Supported via Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-inkling-2-mini` (source build) |
 
 ## Authority boundary
 
 | This repository | Aimee |
 |---|---|
-| Multi-engine launcher, model plugins, and 5 model tool dialects | Authentication, enrollment, and revocation |
+| Multi-engine launcher, model plugins, and 6 model tool dialects | Authentication, enrollment, and revocation |
 | Local native-bank preparation, static Slot 0+1 caches, and ephemeral Slot 2 tail | Authoritative memory storage, revisions, and lifecycle |
 | In-runtime `[R]`/`[W]` CLI tool loop and `GET /v1/native/telemetry` | Source selection (`POST /v1/native/primitive`) and tool catalog (`POST /v1/native/tools`) |
 | Historical research tools, benchmarks, and archived evidence | Command execution (`POST /v1/commands/*`) and writes (`POST /v1/memory/store`) |
@@ -114,7 +115,7 @@ These guarantees have clear edges:
 |---|---|
 | Install the multi-engine launcher, signed `v0.3.4` vLLM wheels, or all 8 vLLM wheels from source | [Installation](docs/install.md) |
 | Understand the 3-slot layout, prefix caching, and trust boundaries | [Architecture](docs/architecture.md) |
-| Enable `--native-tools`, 5 model dialects, hybrid read/write loop, and telemetry | [Native CLI tools](docs/native-tools.md) |
+| Enable `--native-tools`, 6 model dialects, hybrid read/write loop, and telemetry | [Native CLI tools](docs/native-tools.md) |
 | Compare all 7 engines, 8 models, and CLI flags | [Supported engines](docs/engines.md) |
 | Configure, run, and troubleshoot vLLM plugins | [vLLM plugin usage](docs/usage.md) |
 | Run all 8 models on Radiance (`serve-radiance`) | [Radiance guide](docs/radiance.md) |

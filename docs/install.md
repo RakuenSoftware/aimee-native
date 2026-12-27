@@ -444,6 +444,7 @@ with its own isolated Python namespace and bound `libaimee_native.so`:
 | Qwen4 35B A3B | `aimee-qwen4-35b-a3b` | Hybrid MoE Attention + GDN + PLE |
 | Muse Glimmer 1.5 30B | `aimee-muse-glimmer-1-5-30b` | Sliding + full NoPE Attention (52 layers) |
 | NemoChonk Nano 95B A7B | `aimee-nemochonk-nano-95b` | Hybrid MoE + GDP + sparse Attention (72 sublayers; supports `params.json` + `tekken.json`) |
+| Inkling 2 Mini | `aimee-inkling-2-mini` | Looped MoE sliding + full Attention (24 physical / 48 logical layers; 3 core passes) |
 
 ### 3. Install the wheels and verify the environment
 

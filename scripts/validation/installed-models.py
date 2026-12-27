@@ -15,6 +15,7 @@ MODELS = ('gemma4-12b', 'gemma4-26b', 'qwen3-8-27b', 'gemma4-e2b', 'gemma4-e4b')
 ALL_MODELS = (
     'gemma4-e2b', 'gemma4-e4b', 'gemma4-12b', 'gemma4-26b',
     'qwen3-8-27b', 'qwen4-35b-a3b', 'muse-glimmer-1.5-30b', 'nemochonk-nano-95b',
+    'inkling-2-mini',
 )
 
 

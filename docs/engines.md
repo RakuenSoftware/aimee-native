@@ -57,6 +57,7 @@ flowchart TB
 | Qwen4 35B A3B | `qwen4-35b-a3b` | Hybrid MoE Attention + GDN + PLE | `QwenXml` | `aimee-qwen4-35b-a3b` (source build) | Dual RX 7900 XTX: Radiance **2.9.0+**; RTX 5080: `llama.cpp` (`b13546`), SGLang (`1.0.1`), Basalt (`v0.10.0`), Strata CUDA 13 |
 | Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | `aimee-muse-glimmer-1-5-30b` (source build) | Dual RX 7900 XTX: Radiance **2.11.0+**; RTX 5080: `llama.cpp` (`b13546`) |
 | NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | `aimee-nemochonk-nano-95b` (source build) | Dual RX 7900 XTX: Radiance **2.11.0+**; RTX 5080: `llama.cpp` (`b13546`), Basalt (`v0.10.0`), Strata CUDA 13 |
+| Inkling 2 Mini | `inkling-2-mini` | Looped MoE sliding + full Attention (24 physical / 48 logical layers) | `Inkling2` | `aimee-inkling-2-mini` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
 
 See the [multi-engine RTX 5080 validation report](validation/multi-engine-rtx5080-20261220.md)
 for exact timings, offload flags, and upstream engine boundaries (such as

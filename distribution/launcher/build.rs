@@ -193,6 +193,7 @@ fn dialect_variant(name: &str) -> &'static str {
         "gemma4" => "crate::native_tools::ModelToolDialect::Gemma4",
         "muse_atem" => "crate::native_tools::ModelToolDialect::MuseAtem",
         "mistral_tekken" => "crate::native_tools::ModelToolDialect::MistralTekken",
+        "inkling2" => "crate::native_tools::ModelToolDialect::Inkling2",
         "generic_json" => "crate::native_tools::ModelToolDialect::GenericJson",
         other => panic!("models.json: unknown dialect '{other}'"),
     }
