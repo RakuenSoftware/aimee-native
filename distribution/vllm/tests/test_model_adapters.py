@@ -27,6 +27,7 @@ class DedicatedAdapterTests(unittest.TestCase):
         names = (
             "gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b",
             "qwen3-8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b",
+            "inkling-2-mini",
         )
         for name in names:
             self.assertEqual(self.adapter(name).description["adapter"], name)
@@ -39,6 +40,7 @@ class DedicatedAdapterTests(unittest.TestCase):
         for name in (
             "gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b",
             "qwen3-8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b",
+            "inkling-2-mini",
         ):
             adapter = self.adapter(name)
             original = torch.tensor([0, 1, 20, 0])

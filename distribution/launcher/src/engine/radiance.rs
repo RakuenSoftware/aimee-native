@@ -1160,6 +1160,7 @@ mod tests {
     fn radiance_sync_supports_muse_glimmer_and_nemochonk_models() {
         assert!(SUPPORTED_MODELS.contains(&"muse-glimmer-1.5-30b"));
         assert!(SUPPORTED_MODELS.contains(&"nemochonk-nano-95b"));
+        assert!(SUPPORTED_MODELS.contains(&"inkling-2-mini"));
 
         let (url, mock) = spawn_mock_radiance();
         let http = Client::new();
@@ -1167,7 +1168,7 @@ mod tests {
         let p = sample_primitive("1");
 
         let mut ids = Vec::new();
-        for model in ["muse-glimmer-1.5-30b", "nemochonk-nano-95b"] {
+        for model in ["muse-glimmer-1.5-30b", "nemochonk-nano-95b", "inkling-2-mini"] {
             let id = sync_bank_with_radiance(&http, &url, &state, model, &p)
                 .unwrap()
                 .unwrap();
@@ -1179,10 +1180,12 @@ mod tests {
             ids.push(id);
         }
         assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
         let prepares = &mock.lock().unwrap().prepares;
-        assert_eq!(prepares.len(), 2);
+        assert_eq!(prepares.len(), 3);
         assert_eq!(prepares[0], ids[0]);
         assert_eq!(prepares[1], ids[1]);
+        assert_eq!(prepares[2], ids[2]);
     }
 
     #[test]

@@ -304,6 +304,7 @@ pub enum ModelToolDialect {
     Gemma4,
     MuseAtem,
     MistralTekken,
+    Inkling2,
     GenericJson,
 }
 
@@ -334,6 +335,17 @@ pub enum CallWireFormat {
         suffix: &'static str,
         unquoted_keys: bool,
         inline_example_backticks: bool,
+    },
+    /// Prefixed JSON envelope invocation (`{"name":"aimee_cli","args":{"command":...,"args":[...]}}`,
+    /// e.g. Inkling 2 Mini `<|content_invoke_tool_json|>...<|end_message|>`).
+    PrefixedEnvelopeJson {
+        id_prefix: &'static str,
+        header_title: &'static str,
+        syntax_hint: &'static str,
+        render_prefix: &'static str,
+        parse_prefix: &'static str,
+        suffix: &'static str,
+        args_field: &'static str,
     },
 }
 
@@ -427,6 +439,27 @@ pub const DIALECT_SPECS: &[DialectSpec] = &[
         },
     },
     DialectSpec {
+        kind: ModelToolDialect::Inkling2,
+        policy_keys: &["inkling2_mini", "inkling2"],
+        match_tokens: &["inkling"],
+        stop_token: Some("<|end_message|>"),
+        grammar_trigger: "<|content_invoke_tool_json|>",
+        response_wrap: ("<|message_tool|>aimee_cli<|content_text|>", "<|end_message|>"),
+        think_tags: &[
+            ("<|message_model|><|content_thinking|>", "<|end_message|>"),
+            ("<|content_thinking|>", "<|end_message|>"),
+        ],
+        wire: CallWireFormat::PrefixedEnvelopeJson {
+            id_prefix: "call_inkling",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli`:\n",
+            render_prefix: "<|message_model|>aimee_cli<|content_invoke_tool_json|>",
+            parse_prefix: "<|content_invoke_tool_json|>",
+            suffix: "<|end_message|>",
+            args_field: "args",
+        },
+    },
+    DialectSpec {
         kind: ModelToolDialect::QwenXml,
         policy_keys: &["qwen4", "qwen3_8"],
         match_tokens: &["qwen"],
@@ -513,6 +546,16 @@ impl DialectSpec {
                     format!("{prefix}{{\"command\":\"{command}\",\"args\":{args_json}}}{suffix}")
                 }
             }
+            CallWireFormat::PrefixedEnvelopeJson {
+                render_prefix,
+                suffix,
+                args_field,
+                ..
+            } => {
+                format!(
+                    "{render_prefix}{{\"name\":\"aimee_cli\",\"{args_field}\":{{\"command\":\"{command}\",\"args\":{args_json}}}}}{suffix}"
+                )
+            }
         }
     }
 
@@ -548,6 +591,16 @@ impl DialectSpec {
                     out.push_str(&sample);
                     out.push('\n');
                 }
+            }
+            CallWireFormat::PrefixedEnvelopeJson {
+                header_title,
+                syntax_hint,
+                ..
+            } => {
+                out.push_str(header_title);
+                out.push_str(syntax_hint);
+                out.push_str(&self.render_call("CMD", "[\"ARG\"]", false));
+                out.push('\n');
             }
         }
         out
@@ -667,6 +720,36 @@ impl DialectSpec {
                             id: format!("{id_prefix}_{}", *seq),
                             command: command.trim().to_string(),
                             args: parse_args_field(v.get("args")),
+                        });
+                        *seq += 1;
+                    }
+                }
+            }
+            CallWireFormat::PrefixedEnvelopeJson {
+                id_prefix,
+                parse_prefix,
+                args_field,
+                ..
+            } => {
+                if parse_prefix.is_empty() {
+                    return;
+                }
+                let mut rest = content;
+                while let Some(start) = rest.find(parse_prefix) {
+                    let after = rest[start + parse_prefix.len()..].trim_start();
+                    let Some((json_slice, consumed)) = extract_balanced_json_object(after) else {
+                        break;
+                    };
+                    rest = &after[consumed..];
+                    if let Ok(v) = serde_json::from_str::<Value>(json_slice)
+                        && v.get("name").and_then(|x| x.as_str()) == Some("aimee_cli")
+                        && let Some(payload) = v.get(args_field).or_else(|| v.get("arguments"))
+                        && let Some(command) = payload.get("command").and_then(|x| x.as_str())
+                    {
+                        calls.push(ParsedCliCall {
+                            id: format!("{id_prefix}_{}", *seq),
+                            command: command.trim().to_string(),
+                            args: parse_args_field(payload.get("args")),
                         });
                         *seq += 1;
                     }
@@ -1756,11 +1839,37 @@ mod tests {
         assert_eq!(tcalls[0].command, "index span");
         assert_eq!(tcalls[0].args, vec!["bar.rs", "10", "30"]);
 
-        // Think-block stripping covers both NemoChonk `[THINK]...[/THINK]` and Muse Glimmer `to=self<|message|>...<|eom|>`.
+        // Think-block stripping covers NemoChonk, Muse Glimmer, and Inkling 2 Mini.
         assert_eq!(strip_completed_think("[THINK]internal[/THINK]answer"), "answer");
         assert_eq!(
             strip_completed_think("<|start|>assistant to=self<|message|>internal<|eom|>answer"),
             "answer"
+        );
+
+        // Inkling 2 Mini dialect detection, rendering, grammar trigger, stop token, parsing, and think stripping.
+        assert_eq!(detect_dialect("thinkingmachines/Inkling-2-Mini"), ModelToolDialect::Inkling2);
+        assert_eq!(detect_dialect("inkling-2-mini"), ModelToolDialect::Inkling2);
+        let ink = render_tool_bank_for_model("inkling-2-mini", &bank);
+        assert!(ink.contains("<|message_model|>aimee_cli<|content_invoke_tool_json|>"));
+        assert!(ink.contains("\"name\":\"aimee_cli\""));
+        assert!(ink.contains("\"command\":\"index span\""));
+
+        let mut ibody = json!({"model": "inkling-2-mini"});
+        attach_triggered_grammar("inkling-2-mini", &bank, &mut ibody);
+        assert_eq!(ibody["aimee_native_grammar"]["trigger"], "<|content_invoke_tool_json|>");
+
+        let inkling_raw = "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|>aimee_cli<|content_invoke_tool_json|>{\"name\":\"aimee_cli\",\"args\":{\"command\":\"index span\",\"args\":[\"baz.rs\",\"1\",\"20\"]}}<|end_message|>";
+        let icalls = parse_raw_native_cli_calls(inkling_raw);
+        assert_eq!(icalls.len(), 1);
+        assert_eq!(icalls[0].command, "index span");
+        assert_eq!(icalls[0].args, vec!["baz.rs", "1", "20"]);
+        assert_eq!(
+            strip_completed_think("<|message_model|><|content_thinking|>deliberate<|end_message|>answer"),
+            "answer"
+        );
+        assert_eq!(
+            ModelToolDialect::Inkling2.wrap_tool_response("{\"ok\":true}"),
+            "<|message_tool|>aimee_cli<|content_text|>{\"ok\":true}<|end_message|>"
         );
     }
 

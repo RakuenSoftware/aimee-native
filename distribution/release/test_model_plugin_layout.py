@@ -27,6 +27,7 @@ class SharedLayoutTests(unittest.TestCase):
                 ('qwen4-35b-a3b', 'aimee_qwen4_35b_a3b'),
                 ('muse-glimmer-1.5-30b', 'aimee_muse_glimmer_1_5_30b'),
                 ('nemochonk-nano-95b', 'aimee_nemochonk_nano_95b'),
+                ('inkling-2-mini', 'aimee_inkling_2_mini'),
             ]:
                 plugin = root / package
                 write_binding(plugin)

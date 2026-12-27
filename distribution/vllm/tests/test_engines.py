@@ -54,7 +54,8 @@ class EngineRegistryTests(unittest.TestCase):
         self.assertIn('serve-radiance', enrolled_subcommands())
         self.assertIn('serve-smoothinfer', enrolled_subcommands())
         self.assertIn('serve-llamacpp', enrolled_subcommands())
-        self.assertEqual(len(SUPPORTED_MODELS), 8)
+        self.assertEqual(len(SUPPORTED_MODELS), 9)
+        self.assertIn('inkling-2-mini', SUPPORTED_MODELS)
 
     def test_prefix_cache_engines_build_commands_for_all_supported_models(self):
         with tempfile.TemporaryDirectory() as tmp:

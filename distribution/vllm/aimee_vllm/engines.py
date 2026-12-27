@@ -24,6 +24,7 @@ SUPPORTED_MODELS = {
     'qwen4-35b-a3b': ('aimee_qwen4_35b_a3b', 'aimee_qwen4_35b_a3b_adapter'),
     'muse-glimmer-1.5-30b': ('aimee_muse_glimmer_1_5_30b', 'aimee_muse_glimmer_1_5_30b_adapter'),
     'nemochonk-nano-95b': ('aimee_nemochonk_nano_95b', 'aimee_nemochonk_nano_95b_adapter'),
+    'inkling-2-mini': ('aimee_inkling_2_mini', 'aimee_inkling_2_mini_adapter'),
 }
 
 

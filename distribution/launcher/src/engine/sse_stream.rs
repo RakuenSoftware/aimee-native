@@ -401,6 +401,17 @@ fn dialect_raw_triggers() -> Vec<&'static str> {
                     triggers.push(prefix);
                 }
             }
+            CallWireFormat::PrefixedEnvelopeJson {
+                render_prefix,
+                parse_prefix,
+                ..
+            } => {
+                for t in [render_prefix, parse_prefix] {
+                    if !t.is_empty() && !triggers.contains(&t) {
+                        triggers.push(t);
+                    }
+                }
+            }
         }
     }
     triggers
