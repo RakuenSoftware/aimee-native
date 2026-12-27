@@ -119,22 +119,22 @@ pub fn resolve_embedded_socket(explicit: Option<PathBuf>) -> Result<PathBuf> {
         ensure!(sock.is_absolute(), "Aimee embedded socket must be an absolute path");
         return Ok(sock);
     }
-    if let Some(home) = std::env::var_os("AIMEE_HOME").map(PathBuf::from) {
-        if home.is_absolute() {
-            let candidate = home.join("aimee-http.sock");
-            if candidate.exists() {
-                return Ok(candidate);
-            }
+    if let Some(home) = std::env::var_os("AIMEE_HOME").map(PathBuf::from)
+        && home.is_absolute()
+    {
+        let candidate = home.join("aimee-http.sock");
+        if candidate.exists() {
+            return Ok(candidate);
         }
     }
     let default_sock = PathBuf::from("/var/lib/aimee/aimee-http.sock");
     if default_sock.exists() {
         return Ok(default_sock);
     }
-    if let Some(home) = std::env::var_os("AIMEE_HOME").map(PathBuf::from) {
-        if home.is_absolute() {
-            return Ok(home.join("aimee-http.sock"));
-        }
+    if let Some(home) = std::env::var_os("AIMEE_HOME").map(PathBuf::from)
+        && home.is_absolute()
+    {
+        return Ok(home.join("aimee-http.sock"));
     }
     Ok(default_sock)
 }
