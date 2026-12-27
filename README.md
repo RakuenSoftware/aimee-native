@@ -13,7 +13,7 @@ host against
 [Aimee v1.0.2](https://github.com/RakuenSoftware/aimee/releases/tag/v1.0.2)
 over mTLS first, then installs the runtime for your engine:
 
-- **Radiance, `llama.cpp`, SGLang, MLX, Strata, or Basalt (all 8 models):**
+- **Smoothinfer, Radiance, `llama.cpp`, SGLang, MLX, Strata, or Basalt (all models):**
   [Path A: Multi-engine Rust launcher](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native).
 - **Unmodified vLLM 0.30.0 (5 models, signed `v0.3.4` wheels):**
   [Path B: Signed vLLM model plugins](docs/install.md#path-b-install-the-signed-vllm-model-plugins-v034).
@@ -38,18 +38,20 @@ flowchart LR
   Client["Client or Agent Harness"] -->|"OpenAI API (no memory in messages)"| Bridge["aimee-native Bridge or vLLM Plugin"]
   Bridge -->|"mTLS: /v1/native/primitive and /v1/native/tools"| Aimee["Aimee Server (:8743)"]
   Bridge -->|"In-runtime [R]/[W] CLI calls (optional)"| Aimee
-  Bridge -->|"Slot 0+1 static bank + ephemeral Slot 2 tail"| Engine["Local Engine (Radiance, vLLM, llama.cpp, SGLang, MLX, Strata, Basalt)"]
+  Bridge -->|"Slot 0+1 static bank + ephemeral Slot 2 tail"| Engine["Local Engine (Smoothinfer, Radiance, vLLM, llama.cpp, SGLang, MLX, Strata, Basalt)"]
+  Bridge -.->|"Async --ingest-conversations: /v1/sessions/record_transcript + /v1/memory/store"| Aimee
   Engine -->|"Text or SSE stream"| Client
 ```
 
 ## Supported engines and models
 
-**Nine** supported models run across **seven** inference engines through one
+**Nine** supported models run across **eight** inference engines through one
 Rust `InferenceEngine` interface (`distribution/launcher/src/engine/`) and one
 Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
 | Engine | Subcommand | Native state mechanism | Install path |
 |---|---|---|---|
+| **Smoothinfer** | `serve-smoothinfer` | True 3-slot native banks (`/v1/native/banks`, `native_bank_id`) across Attention KV and recurrent states | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
 | **Radiance** | `serve-radiance` | Named static banks (`/v1/native/banks`, `native_bank_id`) + ephemeral Slot 2 tail | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
 | **vLLM** | `serve` | Dedicated attention and hybrid GDN native banks | [Path B (`v0.3.4`)](docs/install.md#path-b-install-the-signed-vllm-model-plugins-v034) or [Path C (source)](docs/install.md#path-c-build-all-8-vllm-model-plugins-from-source) |
 | **`llama.cpp`** | `serve-llamacpp` | Slot state snapshots (`/slots/{id}?action=save\|restore`) + ephemeral Slot 2 tail | [Path A](docs/install.md#path-a-install-the-multi-engine-launcher-aimee-native) |
@@ -74,10 +76,10 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
 | This repository | Aimee |
 |---|---|
-| Multi-engine launcher, model plugins, and 6 model tool dialects | Authentication, enrollment, and revocation |
+| Multi-engine launcher, model plugins, and 7 model tool dialects | Authentication, enrollment, and revocation |
 | Local native-bank preparation, static Slot 0+1 caches, and ephemeral Slot 2 tail | Authoritative memory storage, revisions, and lifecycle |
 | In-runtime `[R]`/`[W]` CLI tool loop and `GET /v1/native/telemetry` | Source selection (`POST /v1/native/primitive`) and tool catalog (`POST /v1/native/tools`) |
-| Historical research tools, benchmarks, and archived evidence | Command execution (`POST /v1/commands/*`) and writes (`POST /v1/memory/store`) |
+| Async `:8001` conversation capture (`--ingest-conversations`) | Command execution (`POST /v1/commands/*`), transcripts (`POST /v1/sessions/record_transcript`), and writes (`POST /v1/memory/store`) |
 
 Every turn checks Aimee over mTLS using the enrolled thin-client profile
 (`remote.conf`, `tls/client.crt`, `tls/client.key`, and `remote-ca.pem` when
@@ -88,8 +90,8 @@ These guarantees have clear edges:
 
 - **Authority outage behavior differs by runtime path.** Dedicated vLLM plugins
   (`serve`) fail closed with HTTP **503** if Aimee is unreachable, denies
-  access, or enrollment changes. Multi-engine HTTP bridges (`serve-radiance`,
-  `serve-llamacpp`, `serve-sglang`, `serve-mlx`, `serve-strata`,
+  access, or enrollment changes. Multi-engine HTTP bridges (`serve-smoothinfer`,
+  `serve-radiance`, `serve-llamacpp`, `serve-sglang`, `serve-mlx`, `serve-strata`,
   `serve-basalt`) degrade without Slot 2 memory recall instead of blocking
   local inference: they reuse a cached static Slot 0+1 bank if warm to protect
   the KV prefix cache, or forward without memory attached, and never inject
@@ -108,6 +110,33 @@ These guarantees have clear edges:
   [multi-engine RTX 5080 validation report](docs/validation/multi-engine-rtx5080-20261220.md).
   Other engine and model combinations define the integration contract and need
   local hardware qualification before production deployment.
+
+## Conversation ingestion (`--ingest-conversations`)
+
+Pass `--ingest-conversations` (or set `AIMEE_NATIVE_INGEST_CONVERSATIONS=1`) on
+any HTTP bridge subcommand (`serve-smoothinfer`, `serve-radiance`,
+`serve-llamacpp`, `serve-sglang`, `serve-mlx`, `serve-strata`, `serve-basalt`)
+to feed completed `:8001` conversations back into Aimee off the hot path.
+
+- **Non-blocking capture:** Completed streaming SSE, hybrid CLI tool-loop, and
+  non-streaming JSON turns enqueue into a bounded 64-slot channel (`try_send`).
+  A full queue drops the ingest item and increments `dropped_queue_full` instead
+  of stalling token generation.
+- **Clean dual writes:** The bridge snapshots client messages before attaching
+  native banks, strips `<think>...</think>` blocks from the reply, and posts to
+  `POST /v1/sessions/record_transcript` and `POST /v1/memory/store`
+  (`store="user"`, `tier="L0"`, `kind="episode"`, deterministic
+  `idempotency_key`) over the enrolled mTLS connection.
+- **Session correlation and opt-out:** Supply `X-Aimee-Session` or
+  `X-SmoothLLM-Session` to pin the session ID. Without a header, the bridge
+  hashes model, scope, system prompt, and first user turn into a stable
+  `native8001_<16hex>` ID so stateless multi-turn clients update the same
+  transcript. Send `X-Aimee-Ingest: off`, `X-SmoothLLM-Skip-Ingest: 1`, or
+  `X-Aimee-Internal: 1` to skip ingestion for internal or synthesis turns.
+- **Telemetry:** `GET /v1/native/telemetry` reports
+  `ingest_conversations_enabled` and `conversation_ingest` counters
+  (`turns_enqueued`, `transcripts_ok`, `transcripts_err`, `memories_ok`,
+  `memories_err`, `skipped`, `dropped_queue_full`, `deduplicated`).
 
 ## Documentation
 
