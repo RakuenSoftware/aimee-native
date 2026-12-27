@@ -434,6 +434,8 @@ impl ConversationIngestor {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| Client::new());
         let sink: PostSink = Arc::new(move |path: &str, payload: &Value| {

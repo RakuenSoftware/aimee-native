@@ -296,8 +296,10 @@ pub fn post_json_cancellable(
             "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             payload.len()
         );
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(payload)?;
+        let mut wire = Vec::with_capacity(head.len() + payload.len());
+        wire.extend_from_slice(head.as_bytes());
+        wire.extend_from_slice(payload);
+        stream.write_all(&wire)?;
         stream.flush()?;
 
         let deadline = Instant::now() + total_timeout;

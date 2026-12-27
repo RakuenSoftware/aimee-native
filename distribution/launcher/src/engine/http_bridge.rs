@@ -516,6 +516,29 @@ impl BridgeState {
     }
 }
 
+fn bind_nodelay_http_server(listen: &str) -> Result<Server> {
+    let listener =
+        std::net::TcpListener::bind(listen).with_context(|| format!("failed to bind {listen}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let one: libc::c_int = 1;
+        // On Linux/Unix, TCP_NODELAY set on the listening socket is inherited by
+        // accepted connections, eliminating 40ms Nagle+delayed-ACK stalls on SSE streams.
+        unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Server::from_listener(listener, None)
+        .map_err(|e| anyhow::anyhow!("failed to start HTTP server on {listen}: {e}"))
+}
+
 /// Bind `listen` and serve requests through `backend` until stopped.
 pub fn serve_bridge<B: BridgeBackend>(
     listen: &str,
@@ -524,25 +547,33 @@ pub fn serve_bridge<B: BridgeBackend>(
     backend: B,
 ) -> Result<()> {
     policy.validate()?;
-    let server =
-        Server::http(listen).map_err(|e| anyhow::anyhow!("failed to bind {listen}: {e}"))?;
+    let server = bind_nodelay_http_server(listen)?;
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(UPSTREAM_HTTP_TIMEOUT)
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .context("failed to build HTTP client")?;
+    let transport = if crate::thin_client::is_unix_endpoint(&connection.endpoint) {
+        "unix"
+    } else {
+        "https"
+    };
     let conn = Arc::new(connection);
     let policy = Arc::new(policy);
     let backend = Arc::new(backend);
     let state = Arc::new(BridgeState::with_conn(conn.clone()));
 
     eprintln!(
-        "Aimee Native ({}): listening on http://{} -> {} (store={}, ingest={})",
+        "Aimee Native ({}): listening on http://{} -> {} (store={}, ingest={}, aimee_transport={})",
         backend.display_name(),
         listen,
         backend.upstream_url(),
         policy.store,
-        policy.ingest_conversations
+        policy.ingest_conversations,
+        transport
     );
 
     for request in server.incoming_requests() {
@@ -1014,6 +1045,16 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 "ingest_conversations_enabled".into(),
                 Value::Bool(policy.ingest_conversations),
             );
+            obj.insert(
+                "aimee_transport".into(),
+                Value::String(
+                    if crate::thin_client::is_unix_endpoint(&conn.endpoint) {
+                        "unix".to_string()
+                    } else {
+                        "https".to_string()
+                    },
+                ),
+            );
         }
         let bytes = serde_json::to_vec(&snap).unwrap_or_default();
         let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
@@ -1220,7 +1261,7 @@ fn handle_bridge_request_with_state<B: BridgeBackend>(
                 .and_then(|_| state.and_then(|s| s.ingestor.clone()));
             std::thread::spawn(move || {
                 let mut acc = ingest_ctx.as_ref().map(|_| SseContentAccumulator::default());
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 16384];
                 while !cancel_bg.load(Ordering::Acquire) {
                     match body_reader.read(&mut buf) {
                         Ok(0) => break,
@@ -2681,6 +2722,7 @@ mod tests {
             .json()
             .unwrap();
         assert_eq!(tel["ingest_conversations_enabled"], true);
+        assert_eq!(tel["aimee_transport"], "https");
         assert_eq!(tel["conversation_ingest"]["turns_enqueued"], 2);
         assert_eq!(tel["conversation_ingest"]["transcripts_ok"], 2);
         assert_eq!(tel["conversation_ingest"]["memories_ok"], 2);
