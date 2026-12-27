@@ -13,6 +13,10 @@ use std::{
 struct Cli {
     #[arg(long)]
     root: Option<PathBuf>,
+    /// Direct path to a co-located aimee-embedded Unix socket (zero-HTTPS local UDS).
+    /// Also honored via AIMEE_EMBEDDED_SOCKET when config.json is absent.
+    #[arg(long)]
+    embedded_socket: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -91,18 +95,54 @@ fn connect_from_aimee(root: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
-fn connect_from_embedded(root: &Path, socket: Option<PathBuf>) -> Result<()> {
-    let sock = native::thin_client::resolve_embedded_socket(socket)?;
-    let connection = native::Config {
+fn embedded_socket_config(root: &Path, socket: &Path) -> Result<native::Config> {
+    let endpoint = format!("unix:{}", socket.display());
+    native::validate_unix_endpoint(&endpoint)?;
+    Ok(native::Config {
         schema: 1,
-        endpoint: format!("unix:{}", sock.display()),
+        endpoint,
         token_file: root.join("embedded-uds-managed"),
         memory_root: root.join("memory"),
         ca_file: None,
         client_identity: None,
         connect_address: None,
         thinclient_home: None,
-    };
+    })
+}
+
+fn load_runtime_connection(
+    root: &Path,
+    explicit_embedded_socket: Option<PathBuf>,
+    missing_ctx: &str,
+) -> Result<native::Config> {
+    if let Some(sock) = explicit_embedded_socket {
+        return embedded_socket_config(root, &sock);
+    }
+    let cfg_path = root.join("config.json");
+    if cfg_path.exists() {
+        return Ok(serde_json::from_slice(
+            &fs::read(&cfg_path).with_context(|| missing_ctx.to_string())?,
+        )?);
+    }
+    if let Some(env_sock) = std::env::var_os("AIMEE_EMBEDDED_SOCKET")
+        && !env_sock.is_empty()
+    {
+        return embedded_socket_config(root, Path::new(&env_sock));
+    }
+    if let Ok(candidate) = native::thin_client::resolve_embedded_socket(None)
+        && let Ok(meta) = fs::metadata(&candidate)
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            return embedded_socket_config(root, &candidate);
+        }
+    }
+    anyhow::bail!("{missing_ctx}")
+}
+
+fn connect_from_embedded(root: &Path, socket: Option<PathBuf>) -> Result<()> {
+    let sock = native::thin_client::resolve_embedded_socket(socket)?;
+    let connection = embedded_socket_config(root, &sock)?;
     let http = reqwest::blocking::Client::new();
     native::primitive::fetch(&http, &connection, "native memory connection", 64)?;
     native::connect_embedded(root, &sock)?;
@@ -200,9 +240,8 @@ fn run() -> Result<()> {
             query,
             limit_tokens,
         } => {
-            let connection: native::Config = serde_json::from_slice(
-                &fs::read(root.join("config.json")).context("connect Aimee first")?,
-            )?;
+            let connection =
+                load_runtime_connection(&root, cli.embedded_socket, "connect Aimee first")?;
             let http = if native::thin_client::is_unix_endpoint(&connection.endpoint) {
                 reqwest::blocking::Client::new()
             } else {
@@ -219,16 +258,25 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&primitive)?);
         }
         Action::ProxyEngine(cmd) => {
-            let connection: native::Config = serde_json::from_slice(
-                &fs::read(root.join("config.json")).with_context(|| {
-                    format!("connect Aimee before starting {}", cmd.subcommand_name())
-                })?,
-            )?;
+            let ctx = format!("connect Aimee before starting {}", cmd.subcommand_name());
+            let connection = load_runtime_connection(&root, cli.embedded_socket, &ctx)?;
             return cmd.run(connection, None);
         }
         Action::Doctor => {
+            let resolved = load_runtime_connection(&root, cli.embedded_socket, "unconnected").ok();
+            let transport = match resolved.as_ref() {
+                Some(cfg) if native::thin_client::is_unix_endpoint(&cfg.endpoint) => "unix",
+                Some(_) => "https",
+                None => "unconnected",
+            };
             println!("root: {}", root.display());
-            println!("connected: {}", root.join("config.json").exists());
+            println!("connected: {}", resolved.is_some());
+            println!("transport: {transport}");
+            if let Some(cfg) = resolved.as_ref()
+                && let Some(sock) = native::unix_socket_path(&cfg.endpoint)
+            {
+                println!("embedded_socket: {}", sock.display());
+            }
             println!("supported_models: {}", native::engine::SUPPORTED_MODELS.join(", "));
             println!("engines: vllm, radiance, smoothinfer, llamacpp, sglang, mlx, strata, basalt");
         }
@@ -302,5 +350,40 @@ mod aimee_enrollment_tests {
         assert_eq!(authorization.recipient.len(), 64);
         fs::remove_file(dir.path().join("remote-ca.pem")).unwrap();
         assert!(native::thin_client::open(&connection).is_ok());
+    }
+
+    #[test]
+    fn runtime_connection_auto_uses_embedded_socket_and_respects_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("aimee-http.sock");
+        // Explicit embedded socket resolves directly without config.json
+        let cfg = load_runtime_connection(dir.path(), Some(sock.clone()), "missing").unwrap();
+        assert_eq!(cfg.endpoint, format!("unix:{}", sock.display()));
+        assert!(native::thin_client::is_unix_endpoint(&cfg.endpoint));
+
+        // Relative or traversal socket path is rejected
+        assert!(
+            load_runtime_connection(dir.path(), Some(PathBuf::from("../evil.sock")), "missing")
+                .is_err()
+        );
+
+        // Explicit config.json takes precedence over ambient embedded defaults
+        let remote_cfg = native::Config {
+            schema: 1,
+            endpoint: "https://remote.example:8743".into(),
+            token_file: dir.path().join("token"),
+            memory_root: dir.path().join("memory"),
+            ca_file: None,
+            client_identity: None,
+            connect_address: None,
+            thinclient_home: None,
+        };
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec_pretty(&remote_cfg).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_runtime_connection(dir.path(), None, "missing").unwrap();
+        assert_eq!(loaded.endpoint, "https://remote.example:8743");
     }
 }
