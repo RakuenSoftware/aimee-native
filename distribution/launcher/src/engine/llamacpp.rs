@@ -36,6 +36,7 @@ pub struct LlamaCppServeOptions {
     pub store: String,
     pub native_tools: bool,
     pub native_budget_tokens: u32,
+    pub ingest_conversations: bool,
 }
 
 /// `llama.cpp` (`llama-server`) backend implementing the shared [`InferenceEngine`] interface.
@@ -61,13 +62,15 @@ impl LlamaCppEngine {
                 store: args.common.store,
                 native_tools: args.common.native_tools,
                 native_budget_tokens: args.common.native_budget_tokens,
+                ingest_conversations: super::resolve_ingest_conversations(args.common.ingest_conversations),
             },
         }
     }
 
     fn policy(&self) -> Result<MemoryPolicy> {
-        MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
-            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)
+        Ok(MemoryPolicy::new(self.options.store.clone(), self.options.limit_tokens)?
+            .with_native_tools(self.options.native_tools, self.options.native_budget_tokens)?
+            .with_ingest_conversations(self.options.ingest_conversations))
     }
 }
 
@@ -330,7 +333,8 @@ impl BridgeBackend for LlamaCppBridgeBackend {
 /// Serve an OpenAI-compatible native-memory bridge in front of `llama-server`.
 pub fn serve_llamacpp(connection: Config, opts: LlamaCppServeOptions) -> Result<()> {
     let policy = MemoryPolicy::new(opts.store.clone(), opts.limit_tokens)?
-        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?;
+        .with_native_tools(opts.native_tools, opts.native_budget_tokens)?
+        .with_ingest_conversations(opts.ingest_conversations);
     let listen = opts.listen.clone();
     serve_bridge(
         &listen,
@@ -558,6 +562,7 @@ mod tests {
             store: "all".into(),
             native_tools: true,
             native_budget_tokens: 16384,
+            ingest_conversations: false,
         });
         assert_eq!(valid.name(), "llamacpp");
         assert!(valid.validate().is_ok());
