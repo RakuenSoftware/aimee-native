@@ -244,6 +244,13 @@ pub fn compute_turn_fingerprint(session_id: &str, last_user: &str, assistant_rep
 }
 
 /// Build the normalized `POST /v1/sessions/record_transcript` payload.
+///
+/// Aimee v1.3.1's `handle_session_record_transcript` imports external
+/// observation envelopes via `aimee_frontend_claude_transcript_import`: each
+/// record must carry `type` (`"user"` or `"assistant"`), matching
+/// `sessionId`, and `message: {role, content}`, while top-level `client_type`
+/// and `provider` are omitted so Aimee applies its default external archive
+/// lane without rejecting unknown source labels.
 pub fn build_record_transcript_payload(turn: &IngestTurn, session_id: &str) -> Option<Value> {
     let assistant_clean = strip_reasoning_blocks(&turn.assistant_reply);
     let mut normalized: Vec<Value> = Vec::with_capacity(turn.ctx.messages.len() + 1);
@@ -254,7 +261,7 @@ pub fn build_record_transcript_payload(turn: &IngestTurn, session_id: &str) -> O
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if role.is_empty() {
+        if !matches!(role, "user" | "assistant") {
             continue;
         }
         let text = extract_message_text(msg);
@@ -263,14 +270,22 @@ pub fn build_record_transcript_payload(turn: &IngestTurn, session_id: &str) -> O
             continue;
         }
         normalized.push(json!({
-            "role": role,
-            "content": truncate_chars(text, MAX_TRANSCRIPT_MSG_CHARS),
+            "type": role,
+            "sessionId": session_id,
+            "message": {
+                "role": role,
+                "content": truncate_chars(text, MAX_TRANSCRIPT_MSG_CHARS),
+            },
         }));
     }
     if !assistant_clean.is_empty() {
         normalized.push(json!({
-            "role": "assistant",
-            "content": truncate_chars(&assistant_clean, MAX_TRANSCRIPT_MSG_CHARS),
+            "type": "assistant",
+            "sessionId": session_id,
+            "message": {
+                "role": "assistant",
+                "content": truncate_chars(&assistant_clean, MAX_TRANSCRIPT_MSG_CHARS),
+            },
         }));
     }
     if normalized.is_empty() {
@@ -279,8 +294,6 @@ pub fn build_record_transcript_payload(turn: &IngestTurn, session_id: &str) -> O
     Some(json!({
         "session_id": session_id,
         "messages": normalized,
-        "client_type": "aimee-native",
-        "provider": turn.ctx.model,
     }))
 }
 
@@ -329,15 +342,13 @@ pub fn build_memory_episode_payload(
         "content": content,
         "confidence": 0.85,
         "idempotency_key": turn_fingerprint,
+        "session_id": session_id,
     });
-    if let Some(ref p) = turn.ctx.project {
-        payload["project"] = Value::String(p.clone());
-    }
-    if let Some(ref w) = turn.ctx.workspace {
-        payload["workspace"] = Value::String(w.clone());
-    }
-    if let Some(ref c) = turn.ctx.cwd {
-        payload["cwd"] = Value::String(c.clone());
+    // Personal `user` memory accepts `project` metadata but rejects `workspace`
+    // (`unsupported personal runtime workspace`), so keep `workspace`/`cwd` out
+    // of the user-store payload.
+    if let Some(p) = turn.ctx.project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["project"] = Value::String(p.to_string());
     }
     Some(payload)
 }
@@ -650,6 +661,7 @@ mod tests {
                 session_id: Some("sess-8001-demo".into()),
                 model: "qwen4-35b-a3b".into(),
                 messages: vec![
+                    json!({"role": "system", "content": "Be concise."}),
                     json!({"role": "user", "content": "Remember our deploy port is 8001."}),
                 ],
                 project: Some("smoothllm".into()),
@@ -681,11 +693,18 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].0, "/v1/sessions/record_transcript");
         assert_eq!(recorded[0].1["session_id"], "sess-8001-demo");
-        assert_eq!(recorded[0].1["client_type"], "aimee-native");
-        assert_eq!(recorded[0].1["provider"], "qwen4-35b-a3b");
-        assert_eq!(recorded[0].1["messages"].as_array().unwrap().len(), 2);
+        assert!(recorded[0].1.get("client_type").is_none());
+        assert!(recorded[0].1.get("provider").is_none());
+        let msgs = recorded[0].1["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "system messages must be filtered out of observation envelopes");
+        assert_eq!(msgs[0]["type"], "user");
+        assert_eq!(msgs[0]["sessionId"], "sess-8001-demo");
+        assert_eq!(msgs[0]["message"]["role"], "user");
+        assert_eq!(msgs[1]["type"], "assistant");
+        assert_eq!(msgs[1]["sessionId"], "sess-8001-demo");
+        assert_eq!(msgs[1]["message"]["role"], "assistant");
         assert_eq!(
-            recorded[0].1["messages"][1]["content"],
+            msgs[1]["message"]["content"],
             "Noted, port 8001 is aimee-native."
         );
 
@@ -693,7 +712,10 @@ mod tests {
         assert_eq!(recorded[1].1["store"], "user");
         assert_eq!(recorded[1].1["tier"], "L0");
         assert_eq!(recorded[1].1["kind"], "episode");
+        assert_eq!(recorded[1].1["session_id"], "sess-8001-demo");
         assert_eq!(recorded[1].1["project"], "smoothllm");
+        assert!(recorded[1].1.get("workspace").is_none());
+        assert!(recorded[1].1.get("cwd").is_none());
         assert!(
             recorded[1].1["content"]
                 .as_str()
