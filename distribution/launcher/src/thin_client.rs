@@ -354,7 +354,7 @@ pub fn post_json_unix(
     stream.write_all(&wire)?;
     stream.flush()?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut status_line = String::new();
     let n = reader.read_line(&mut status_line)?;
     ensure!(n > 0, "embedded Aimee closed UDS connection before status line");
