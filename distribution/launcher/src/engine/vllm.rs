@@ -104,19 +104,10 @@ impl InferenceEngine for VllmEngine {
         };
         let config_raw = fs::read(config_path)?;
         let identity = thin_client::open(&connection)?;
-        // Recipient is bound to the actual enrolled identity, never supplied
-        // by the HTTP caller or an operator-maintained account map.
-        let home = connection
-            .thinclient_home
-            .as_ref()
-            .context("thin client required")?;
-        let recipient = hex::encode(Sha256::digest(
-            [
-                connection.endpoint.as_bytes(),
-                &fs::read(home.join("tls/client.crt"))?,
-            ]
-            .concat(),
-        ));
+        // Recipient is bound to the actual enrolled identity (client cert for
+        // remote mTLS, or canonical Unix socket path for same-box embedded UDS),
+        // never supplied by the HTTP caller or an operator-maintained map.
+        let recipient = identity.recipient;
         let actual = hex::encode(Sha256::digest(config_raw));
         primitive::fetch(&identity.http, &connection, "native memory connection", 64)?;
 

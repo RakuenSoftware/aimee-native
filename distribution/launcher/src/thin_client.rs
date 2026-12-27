@@ -14,8 +14,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -104,13 +105,67 @@ pub fn read_private_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Build a thin-client [`Config`] pointing at an enrolled Aimee home directory.
+/// Returns `true` if `endpoint` targets a co-located embedded Aimee server
+/// over a local Unix domain socket (`unix:/path/to/aimee-http.sock`).
+pub fn is_unix_endpoint(endpoint: &str) -> bool {
+    crate::unix_socket_path(endpoint).is_some()
+}
+
+/// Resolve the local embedded Aimee Unix socket path from explicit flag,
+/// `AIMEE_EMBEDDED_SOCKET`, `$AIMEE_HOME/aimee-http.sock`, or
+/// `/var/lib/aimee/aimee-http.sock`.
+pub fn resolve_embedded_socket(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(sock) = explicit.or_else(|| std::env::var_os("AIMEE_EMBEDDED_SOCKET").map(PathBuf::from)) {
+        ensure!(sock.is_absolute(), "Aimee embedded socket must be an absolute path");
+        return Ok(sock);
+    }
+    if let Some(home) = std::env::var_os("AIMEE_HOME").map(PathBuf::from) {
+        if home.is_absolute() {
+            let candidate = home.join("aimee-http.sock");
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let default_sock = PathBuf::from("/var/lib/aimee/aimee-http.sock");
+    if default_sock.exists() {
+        return Ok(default_sock);
+    }
+    if let Some(home) = std::env::var_os("AIMEE_HOME").map(PathBuf::from) {
+        if home.is_absolute() {
+            return Ok(home.join("aimee-http.sock"));
+        }
+    }
+    Ok(default_sock)
+}
+
+/// Build a thin-client [`Config`] pointing at an enrolled Aimee home directory,
+/// or directly at a co-located embedded Unix socket (`<home>/aimee-http.sock`)
+/// when `remote.conf` is absent.
 pub fn enrolled_connection(
     token_placeholder: PathBuf,
     memory_root: PathBuf,
     home: &Path,
 ) -> Result<Config> {
-    let remote = String::from_utf8(read_private_file(&home.join("remote.conf"))?)?;
+    let remote_conf = home.join("remote.conf");
+    if !remote_conf.exists() {
+        let local_sock = home.join("aimee-http.sock");
+        if let Ok(meta) = fs::metadata(&local_sock)
+            && meta.file_type().is_socket()
+        {
+            return Ok(Config {
+                schema: 1,
+                endpoint: format!("unix:{}", local_sock.display()),
+                token_file: token_placeholder,
+                memory_root,
+                ca_file: None,
+                client_identity: None,
+                connect_address: None,
+                thinclient_home: Some(home.to_path_buf()),
+            });
+        }
+    }
+    let remote = String::from_utf8(read_private_file(&remote_conf)?)?;
     let endpoint = remote
         .lines()
         .next()
@@ -173,6 +228,22 @@ fn get_or_build_mtls_client(identity: &[u8], ca_pin: Option<&[u8]>) -> Result<Cl
 }
 
 pub fn open(connection: &Config) -> Result<Authorization> {
+    if let Some(sock) = crate::unix_socket_path(&connection.endpoint) {
+        let meta = fs::metadata(sock).with_context(|| {
+            format!("Aimee embedded Unix socket unavailable: {}", sock.display())
+        })?;
+        ensure!(
+            meta.file_type().is_socket(),
+            "Aimee embedded endpoint is not a Unix socket: {}",
+            sock.display()
+        );
+        let recipient = hex::encode(Sha256::digest(connection.endpoint.as_bytes()));
+        return Ok(Authorization {
+            http: Client::new(),
+            token: String::new(),
+            recipient,
+        });
+    }
     let home = connection
         .thinclient_home
         .as_ref()
@@ -218,6 +289,144 @@ pub fn open(connection: &Config) -> Result<Authorization> {
 /// When `require_success` is `true`, non-2xx responses fail (with HTTP 401/403
 /// wrapped in [`AuthorityDeniedError`]); when `false`, HTTP 401/403 still
 /// returns [`AuthorityDeniedError`] while other error bodies are returned as raw bytes.
+const MAX_RESPONSE_BYTES: usize = 1 << 20;
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line)?;
+        ensure!(n > 0, "unexpected EOF while reading chunked UDS response");
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .with_context(|| format!("invalid chunk size in UDS response: {size_hex:?}"))?;
+        if chunk_len == 0 {
+            break;
+        }
+        ensure!(
+            out.len().saturating_add(chunk_len) <= limit,
+            "Aimee UDS response exceeds limit"
+        );
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+    Ok(out)
+}
+
+/// Send a JSON `POST` directly to a co-located embedded Aimee server over its
+/// Unix domain socket (kernel `SO_PEERCRED`-attested; no HTTPS/TLS/bearer
+/// required on the same host), with a 1 MiB response bound.
+pub fn post_json_unix(
+    socket_path: &Path,
+    path: &str,
+    payload: &Value,
+    require_success: bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        path.starts_with('/') && !path.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+        "invalid request path for Aimee UDS call"
+    );
+    let body = serde_json::to_vec(payload)?;
+    let mut stream = UnixStream::connect(socket_path).with_context(|| {
+        format!(
+            "failed to connect to embedded Aimee socket {} for {path}",
+            socket_path.display()
+        )
+    })?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3600)))?;
+
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line)?;
+    ensure!(n > 0, "embedded Aimee closed UDS connection before status line");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .context("malformed HTTP status line from embedded Aimee UDS")?
+        .parse()
+        .context("invalid HTTP status code from embedded Aimee UDS")?;
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut header_bytes = status_line.len();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line)?;
+        ensure!(read > 0, "truncated HTTP headers from embedded Aimee UDS");
+        header_bytes += read;
+        ensure!(header_bytes <= 64 * 1024, "HTTP headers from embedded Aimee UDS exceed limit");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .context("invalid Content-Length from embedded Aimee UDS")?,
+                );
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    if matches!(status_code, 401 | 403) {
+        return Err(AuthorityDeniedError {
+            status: Some(status_code),
+            detail: format!("{path} rejected local UDS peer credentials"),
+        }
+        .into());
+    }
+    if require_success && !(200..300).contains(&status_code) {
+        anyhow::bail!("embedded Aimee UDS {path} returned HTTP {status_code}");
+    }
+
+    let bytes = if chunked {
+        read_chunked_body(&mut reader, MAX_RESPONSE_BYTES)?
+    } else if let Some(len) = content_length {
+        ensure!(
+            len <= MAX_RESPONSE_BYTES,
+            "Aimee response from {path} exceeds limit"
+        );
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .take((MAX_RESPONSE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)?;
+        ensure!(
+            buf.len() <= MAX_RESPONSE_BYTES,
+            "Aimee response from {path} exceeds limit"
+        );
+        buf
+    };
+    Ok(bytes)
+}
+
 pub fn post_json(
     http: &Client,
     connection: &Config,
@@ -226,6 +435,19 @@ pub fn post_json(
     expected_recipient: Option<&str>,
     require_success: bool,
 ) -> Result<Vec<u8>> {
+    if let Some(sock) = crate::unix_socket_path(&connection.endpoint) {
+        if let Some(expected) = expected_recipient {
+            let actual = hex::encode(Sha256::digest(connection.endpoint.as_bytes()));
+            if actual != expected {
+                return Err(AuthorityDeniedError {
+                    status: None,
+                    detail: "Aimee embedded endpoint changed; restart the model connection".into(),
+                }
+                .into());
+            }
+        }
+        return post_json_unix(sock, path, payload, require_success);
+    }
     if connection.thinclient_home.is_some() || expected_recipient.is_some() {
         let current = open(connection)?;
         if let Some(expected) = expected_recipient
@@ -396,5 +618,82 @@ mod tests {
         )
         .unwrap_err();
         assert!(is_authority_denied(&err));
+    }
+
+    #[test]
+    fn embedded_unix_socket_post_json_and_enrolled_connection_skip_https() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("aimee-http.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = match idx {
+                    0 => {
+                        let body = br#"{"schema":1,"records":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            std::str::from_utf8(body).unwrap()
+                        )
+                    }
+                    1 => {
+                        let body = r#"{"ok":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let conn = enrolled_connection(dir.path().join("unused"), dir.path().join("mem"), dir.path())
+            .unwrap();
+        assert!(is_unix_endpoint(&conn.endpoint));
+        let auth = open(&conn).unwrap();
+        assert!(auth.token.is_empty());
+
+        let r1 = post_json(
+            &auth.http,
+            &conn,
+            "/v1/native/primitive",
+            &serde_json::json!({"query": "test"}),
+            Some(&auth.recipient),
+            true,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&r1).unwrap()["schema"], 1);
+
+        let r2 = post_json(
+            &auth.http,
+            &conn,
+            "/v1/native/tools",
+            &serde_json::json!({}),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&r2).unwrap()["ok"], true);
+
+        let err = post_json(
+            &auth.http,
+            &conn,
+            "/v1/native/primitive",
+            &serde_json::json!({}),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(is_authority_denied(&err));
+
+        handle.join().unwrap();
     }
 }
