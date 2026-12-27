@@ -280,12 +280,16 @@ pub fn post_json_cancellable(
         bail!("downstream client disconnected before upstream POST");
     }
     if let Some((host, port, host_header, path)) = parse_plain_http_url(url) {
-        let mut addrs = (host.as_str(), port)
-            .to_socket_addrs()
-            .with_context(|| format!("failed to resolve upstream {host}:{port}"))?;
-        let addr = addrs
-            .next()
-            .with_context(|| format!("no addresses resolved for {host}:{port}"))?;
+        let addr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            std::net::SocketAddr::new(ip, port)
+        } else {
+            let mut addrs = (host.as_str(), port)
+                .to_socket_addrs()
+                .with_context(|| format!("failed to resolve upstream {host}:{port}"))?;
+            addrs
+                .next()
+                .with_context(|| format!("no addresses resolved for {host}:{port}"))?
+        };
         let mut stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)
             .with_context(|| format!("failed to connect to upstream {addr}"))?;
         let _ = stream.set_nodelay(true);
@@ -303,7 +307,7 @@ pub fn post_json_cancellable(
         stream.flush()?;
 
         let deadline = Instant::now() + total_timeout;
-        let mut reader = BufReader::new(CancellableTcpReader {
+        let mut reader = BufReader::with_capacity(16 * 1024, CancellableTcpReader {
             stream,
             cancel,
             deadline,

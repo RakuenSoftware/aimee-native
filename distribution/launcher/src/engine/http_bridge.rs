@@ -533,6 +533,13 @@ fn bind_nodelay_http_server(listen: &str) -> Result<Server> {
                 (&raw const one).cast::<libc::c_void>(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
         }
     }
     Server::from_listener(listener, None)
