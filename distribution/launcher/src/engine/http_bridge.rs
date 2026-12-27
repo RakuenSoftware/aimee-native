@@ -2739,9 +2739,13 @@ mod tests {
         assert_eq!(recorded.len(), 4);
         assert_eq!(recorded[0].0, "/v1/sessions/record_transcript");
         assert_eq!(recorded[0].1["session_id"], "sess-json-1");
-        assert_eq!(recorded[0].1["messages"][1]["content"], "JSON reply!");
+        assert_eq!(recorded[0].1["messages"][1]["type"], "assistant");
+        assert_eq!(recorded[0].1["messages"][1]["sessionId"], "sess-json-1");
+        assert_eq!(recorded[0].1["messages"][1]["message"]["content"], "JSON reply!");
         assert_eq!(recorded[2].0, "/v1/sessions/record_transcript");
         assert_eq!(recorded[2].1["session_id"], "sess-sse-2");
-        assert_eq!(recorded[2].1["messages"][1]["content"], "Streamed reply!");
+        assert_eq!(recorded[2].1["messages"][1]["type"], "assistant");
+        assert_eq!(recorded[2].1["messages"][1]["sessionId"], "sess-sse-2");
+        assert_eq!(recorded[2].1["messages"][1]["message"]["content"], "Streamed reply!");
     }
 }
