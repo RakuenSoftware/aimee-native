@@ -31,11 +31,20 @@ enum Action {
         #[arg(long)]
         connect_address: Option<std::net::SocketAddr>,
     },
-    /// Connect using an existing, certificate-enrolled Aimee thin client.
+    /// Connect using an existing, certificate-enrolled Aimee thin client (or
+    /// directly over a co-located embedded Unix domain socket when present).
     ConnectAimee {
         /// Aimee's client home; defaults to AIMEE_HOME, AIMEE_PROFILE, or ~/.config/aimee.
         #[arg(long)]
         aimee_home: Option<PathBuf>,
+    },
+    /// Connect directly to a co-located aimee-embedded instance over its local
+    /// Unix domain socket (zero HTTPS/TLS/mTLS on the same host).
+    ConnectEmbedded {
+        /// Path to aimee-http.sock; defaults to AIMEE_EMBEDDED_SOCKET,
+        /// $AIMEE_HOME/aimee-http.sock, or /var/lib/aimee/aimee-http.sock.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Check the enrolled Aimee source primitive on this inference host.
     FetchPrimitive {
@@ -59,6 +68,16 @@ fn enrolled_connection(root: &Path, home: &Path) -> Result<native::Config> {
 
 fn connect_from_aimee(root: &Path, home: &Path) -> Result<()> {
     let connection = enrolled_connection(root, home)?;
+    if let Some(sock) = native::unix_socket_path(&connection.endpoint) {
+        let http = reqwest::blocking::Client::new();
+        native::primitive::fetch(&http, &connection, "native memory connection", 64)?;
+        native::connect_embedded(root, sock)?;
+        println!(
+            "Connected directly to embedded Aimee over local Unix socket ({}).",
+            sock.display()
+        );
+        return Ok(());
+    }
     let current = native::thin_client::open(&connection)?;
     native::primitive::fetch_with_token(
         &current.http,
@@ -69,6 +88,28 @@ fn connect_from_aimee(root: &Path, home: &Path) -> Result<()> {
     )?;
     native::connect_with_thinclient(root, &connection.endpoint, home)?;
     println!("Authenticated Aimee native-memory connection established.");
+    Ok(())
+}
+
+fn connect_from_embedded(root: &Path, socket: Option<PathBuf>) -> Result<()> {
+    let sock = native::thin_client::resolve_embedded_socket(socket)?;
+    let connection = native::Config {
+        schema: 1,
+        endpoint: format!("unix:{}", sock.display()),
+        token_file: root.join("embedded-uds-managed"),
+        memory_root: root.join("memory"),
+        ca_file: None,
+        client_identity: None,
+        connect_address: None,
+        thinclient_home: None,
+    };
+    let http = reqwest::blocking::Client::new();
+    native::primitive::fetch(&http, &connection, "native memory connection", 64)?;
+    native::connect_embedded(root, &sock)?;
+    println!(
+        "Connected directly to embedded Aimee over local Unix socket ({}).",
+        sock.display()
+    );
     Ok(())
 }
 
@@ -152,6 +193,9 @@ fn run() -> Result<()> {
             let home = native::thin_client::resolve_aimee_home(aimee_home)?;
             connect_from_aimee(&root, &home)?;
         }
+        Action::ConnectEmbedded { socket } => {
+            connect_from_embedded(&root, socket)?;
+        }
         Action::FetchPrimitive {
             query,
             limit_tokens,
@@ -159,14 +203,18 @@ fn run() -> Result<()> {
             let connection: native::Config = serde_json::from_slice(
                 &fs::read(root.join("config.json")).context("connect Aimee first")?,
             )?;
-            let ca = connection.ca_file.as_ref().map(fs::read).transpose()?;
-            let identity = connection.client_identity.as_ref().map(fs::read).transpose()?;
-            let http = tls_client(
-                ca.as_deref(),
-                identity.as_deref(),
-                Some(&connection.endpoint),
-                connection.connect_address,
-            )?;
+            let http = if native::thin_client::is_unix_endpoint(&connection.endpoint) {
+                reqwest::blocking::Client::new()
+            } else {
+                let ca = connection.ca_file.as_ref().map(fs::read).transpose()?;
+                let identity = connection.client_identity.as_ref().map(fs::read).transpose()?;
+                tls_client(
+                    ca.as_deref(),
+                    identity.as_deref(),
+                    Some(&connection.endpoint),
+                    connection.connect_address,
+                )?
+            };
             let primitive = native::primitive::fetch(&http, &connection, &query, limit_tokens)?;
             println!("{}", serde_json::to_string_pretty(&primitive)?);
         }

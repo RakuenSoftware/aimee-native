@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -76,6 +76,67 @@ fn lock(root: &Path) -> Result<File> {
     f.try_lock_exclusive()
         .context("another aimee-native operation is active")?;
     Ok(f)
+}
+
+pub fn unix_socket_path(endpoint: &str) -> Option<&Path> {
+    let raw = endpoint.strip_prefix("unix:")?;
+    if raw.is_empty()
+        || !raw.starts_with('/')
+        || raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    {
+        return None;
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+pub fn validate_unix_endpoint(endpoint: &str) -> Result<PathBuf> {
+    let path = unix_socket_path(endpoint)
+        .context("Aimee Unix endpoint must be unix:/absolute/path without '..'")?;
+    Ok(path.to_path_buf())
+}
+
+pub fn connect_embedded(root: &Path, socket_path: &Path) -> Result<()> {
+    ensure!(
+        socket_path.is_absolute()
+            && !socket_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "Aimee embedded socket path must be absolute without '..'"
+    );
+    let meta = fs::metadata(socket_path).with_context(|| {
+        format!(
+            "Aimee embedded Unix socket not found: {}",
+            socket_path.display()
+        )
+    })?;
+    ensure!(
+        meta.file_type().is_socket(),
+        "Aimee embedded path is not a Unix socket: {}",
+        socket_path.display()
+    );
+    let endpoint = format!("unix:{}", socket_path.display());
+    let _guard = lock(root)?;
+    let memory_root = root.join("memory");
+    private_dir(&memory_root)?;
+    let config = Config {
+        schema: 1,
+        endpoint,
+        token_file: root.join("embedded-uds-managed"),
+        memory_root,
+        ca_file: None,
+        client_identity: None,
+        connect_address: None,
+        thinclient_home: None,
+    };
+    atomic(&root.join("config.json"), &serde_json::to_vec_pretty(&config)?)?;
+    Ok(())
 }
 
 pub fn validate_endpoint(endpoint: &str) -> Result<reqwest::Url> {
