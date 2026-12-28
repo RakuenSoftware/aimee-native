@@ -43,6 +43,8 @@ class FinalizationTests(unittest.TestCase):
                 'aimee_inkling_2_mini',
                 'aimee_deepseek_v3', 'aimee_deepseek_v3_2',
                 'aimee_deepseek_v4_flash', 'aimee_deepseek_v4_pro',
+                'aimee_minimax_m3_1_flash', 'aimee_minimax_m4',
+                'aimee_glm_5_3_flash', 'aimee_glm_5_4',
                 'aimee_native_runtime',
             )
             for package in packages:

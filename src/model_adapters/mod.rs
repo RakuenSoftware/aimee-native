@@ -10,7 +10,11 @@ const SELECTED_ADAPTER_COUNT: usize = cfg!(feature = "adapter-gemma4-12b") as us
     + cfg!(feature = "adapter-deepseek-v3") as usize
     + cfg!(feature = "adapter-deepseek-v3-2") as usize
     + cfg!(feature = "adapter-deepseek-v4-flash") as usize
-    + cfg!(feature = "adapter-deepseek-v4-pro") as usize;
+    + cfg!(feature = "adapter-deepseek-v4-pro") as usize
+    + cfg!(feature = "adapter-minimax-m3-1-flash") as usize
+    + cfg!(feature = "adapter-minimax-m4") as usize
+    + cfg!(feature = "adapter-glm-5-3-flash") as usize
+    + cfg!(feature = "adapter-glm-5-4") as usize;
 #[allow(clippy::absurd_extreme_comparisons)]
 const _: () = assert!(
     SELECTED_ADAPTER_COUNT <= 1,
@@ -21,34 +25,42 @@ mod abi;
 pub mod base;
 mod publication;
 
-#[cfg(any(feature="adapter-gemma4-12b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-gemma4-12b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod gemma4_12b;
-#[cfg(any(feature="adapter-gemma4-26b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-gemma4-26b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod gemma4_26b;
-#[cfg(any(feature="adapter-qwen3-8-27b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-qwen3-8-27b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod qwen3_8_27b;
-#[cfg(any(feature="adapter-qwen4-35b-a3b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-qwen4-35b-a3b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod qwen4_35b_a3b;
-#[cfg(any(feature="adapter-gemma4-e2b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-gemma4-e2b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod gemma4_e2b;
-#[cfg(any(feature="adapter-gemma4-e4b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-gemma4-e4b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod gemma4_e4b;
-#[cfg(any(feature="adapter-muse-glimmer-1-5-30b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-muse-glimmer-1-5-30b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod muse_glimmer_1_5_30b;
-#[cfg(any(feature="adapter-nemochonk-nano-95b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-nemochonk-nano-95b", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod nemochonk_nano_95b;
-#[cfg(any(feature="adapter-inkling-2-mini", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-inkling-2-mini", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod inkling_2_mini;
-#[cfg(any(feature="adapter-deepseek-v3", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-deepseek-v3", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod deepseek_v3;
-#[cfg(any(feature="adapter-deepseek-v3-2", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-deepseek-v3-2", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod deepseek_v3_2;
-#[cfg(any(feature="adapter-deepseek-v4-flash", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-deepseek-v4-flash", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod deepseek_v4_flash;
-#[cfg(any(feature="adapter-deepseek-v4-pro", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(any(feature="adapter-deepseek-v4-pro", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 pub mod deepseek_v4_pro;
+#[cfg(any(feature="adapter-minimax-m3-1-flash", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
+pub mod minimax_m3_1_flash;
+#[cfg(any(feature="adapter-minimax-m4", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
+pub mod minimax_m4;
+#[cfg(any(feature="adapter-glm-5-3-flash", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
+pub mod glm_5_3_flash;
+#[cfg(any(feature="adapter-glm-5-4", not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
+pub mod glm_5_4;
 
-#[cfg(all(test,not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro"))))]
+#[cfg(all(test,not(any(feature="adapter-gemma4-12b",feature="adapter-gemma4-26b",feature="adapter-qwen3-8-27b",feature="adapter-qwen4-35b-a3b",feature="adapter-gemma4-e2b",feature="adapter-gemma4-e4b",feature="adapter-muse-glimmer-1-5-30b",feature="adapter-nemochonk-nano-95b",feature="adapter-inkling-2-mini",feature="adapter-deepseek-v3",feature="adapter-deepseek-v3-2",feature="adapter-deepseek-v4-flash",feature="adapter-deepseek-v4-pro",feature="adapter-minimax-m3-1-flash",feature="adapter-minimax-m4",feature="adapter-glm-5-3-flash",feature="adapter-glm-5-4"))))]
 mod tests {
     use super::*;
     use serde_json::{Value,json};
@@ -81,8 +93,12 @@ mod tests {
             config("deepseek-v3.2"),
             config("deepseek-v4-flash"),
             config("deepseek-v4-pro"),
+            config("minimax-m3.1-flash"),
+            config("minimax-m4"),
+            config("glm-5.3-flash"),
+            config("glm-5.4"),
         ];
-        let validators:[fn(&Value)->anyhow::Result<()>;13]=[
+        let validators:[fn(&Value)->anyhow::Result<()>;17]=[
             gemma4_12b::validate,
             gemma4_26b::validate,
             qwen3_8_27b::validate,
@@ -96,6 +112,10 @@ mod tests {
             deepseek_v3_2::validate,
             deepseek_v4_flash::validate,
             deepseek_v4_pro::validate,
+            minimax_m3_1_flash::validate,
+            minimax_m4::validate,
+            glm_5_3_flash::validate,
+            glm_5_4::validate,
         ];
         for (i,validate) in validators.iter().enumerate() {
             for (j,c) in models.iter().enumerate() {
@@ -117,6 +137,10 @@ mod tests {
             ("deepseek-v3.2",deepseek_v3_2::request),
             ("deepseek-v4-flash",deepseek_v4_flash::request),
             ("deepseek-v4-pro",deepseek_v4_pro::request),
+            ("minimax-m3.1-flash",minimax_m3_1_flash::request),
+            ("minimax-m4",minimax_m4::request),
+            ("glm-5.3-flash",glm_5_3_flash::request),
+            ("glm-5.4",glm_5_4::request),
         ] {
             let input=json!({"config":config(name),"op":"positions","positions":[[0,1,40,41,42]],"ranges":[[0,2,82],[2,5,0]]});
             assert_eq!(request(&input).unwrap(),json!([[82,83,40,41,42]]));
@@ -256,6 +280,102 @@ mod tests {
         assert!(deepseek_v4_pro::validate(&v4p_bad_experts).is_err());
     }
     #[test]
+    fn minimax_and_glm5_adapters_validate_prefix_sparse_gqa_kda_and_looped_mla_strictly() {
+        // MiniMax-M3.1-Flash & MiniMax-M4 (MSA / MSA2 sparse-block GQA + closed prefix).
+        for (name, request, layers, kv_heads, head_dim) in [
+            ("minimax-m3.1-flash", minimax_m3_1_flash::request as fn(&Value) -> anyhow::Result<Value>, 60u64, 4u64, 128u64),
+            ("minimax-m4", minimax_m4::request, 68u64, 1u64, 256u64),
+        ] {
+            let cfg = config(name);
+            let desc = request(&json!({"config": cfg, "op": "describe"})).unwrap();
+            assert_eq!(desc["adapter"], name);
+            assert_eq!(desc["recurrent"], false);
+            assert_eq!(desc["layers"], layers);
+            assert_eq!(desc["attention"], "sparse_block_gqa");
+
+            let mut input = json!({"config": cfg, "op": "render_prefix", "context": "  Instructions.  ", "facts": ["Approved fact."]});
+            let prefix = request(&input).unwrap()["text"].as_str().unwrap().to_owned();
+            assert_eq!(prefix, "]~!b[]~b]system\nInstructions.\n\nAuthoritative memory:\nApproved fact.[e~[\n");
+            input["op"] = json!("validate_prefix_text");
+            input["text"] = json!(prefix);
+            request(&input).unwrap();
+
+            let segments: Vec<_> = (0..layers)
+                .flat_map(|i| [false, true].map(move |value| json!({"layer": i, "value": value, "heads": kv_heads, "width": head_dim, "positions": 82})))
+                .collect();
+            let seg_req = json!({"config": cfg, "op": "segments", "positions": 82, "segments": segments});
+            request(&seg_req).unwrap();
+            let mut bad_heads = seg_req.clone();
+            bad_heads["segments"][0]["heads"] = json!(kv_heads + 1);
+            assert!(request(&bad_heads).is_err());
+            assert!(request(&json!({"config": cfg, "op": "seed_plan", "requests": [], "capacity": 4})).is_err());
+        }
+
+        // GLM-5.3-Flash: 45-layer hybrid (34 KDA linear recurrent + 11 sparse NoPE MLA latent layers).
+        {
+            let cfg = config("glm-5.3-flash");
+            let desc = glm_5_3_flash::request(&json!({"config": cfg, "op": "describe"})).unwrap();
+            assert_eq!(desc["adapter"], "glm-5.3-flash");
+            assert_eq!(desc["recurrent"], true);
+            assert_eq!(desc["layers"], 45);
+            assert_eq!(desc["attention"], "mla");
+            assert_eq!(desc["kv_latent_width"], 512);
+            assert_eq!(desc["sparse_indexer"], true);
+
+            let mut input = json!({"config": cfg, "op": "render_prefix", "context": "  Instructions.  ", "facts": ["Approved fact."]});
+            let prefix = glm_5_3_flash::request(&input).unwrap()["text"].as_str().unwrap().to_owned();
+            assert_eq!(prefix, "[gMASK]<sop><|system|>\nInstructions.\n\nAuthoritative memory:\nApproved fact.\n");
+            input["op"] = json!("validate_prefix_text");
+            input["text"] = json!(prefix);
+            glm_5_3_flash::request(&input).unwrap();
+
+            let segments: Vec<_> = (0..45u64)
+                .filter(|i| i % 4 == 3)
+                .map(|i| json!({"layer": i, "value": false, "heads": 1, "width": 512, "positions": 82}))
+                .collect();
+            assert_eq!(segments.len(), 11);
+            glm_5_3_flash::request(&json!({"config": cfg, "op": "segments", "positions": 82, "segments": segments})).unwrap();
+
+            let mut layouts = Vec::new();
+            let mut offset = 0u64;
+            for layer in 0..45u64 {
+                if layer % 4 == 3 { continue; }
+                // conv_channels = 2*64*128 + 64*128 = 24576; conv_bytes = 24576*4*2 = 196608
+                // recurrent_bytes = 64*128*128*4 = 4194304
+                layouts.push(json!({"layer": layer, "part": "conv", "dtype": "bf16", "shape": [1, 24576, 4], "bytes": 196608, "offset": offset}));
+                offset += 196608;
+                layouts.push(json!({"layer": layer, "part": "recurrent", "dtype": "f32", "shape": [1, 64, 128, 128], "bytes": 4194304, "offset": offset}));
+                offset += 4194304;
+            }
+            assert_eq!(layouts.len(), 68);
+            glm_5_3_flash::request(&json!({"config": cfg, "op": "recurrent_layout", "layouts": layouts, "bytes": offset})).unwrap();
+        }
+
+        // GLM-5.4: 78 physical / 106 logical looped MLA + DSA layers.
+        {
+            let cfg = config("glm-5.4");
+            let desc = glm_5_4::request(&json!({"config": cfg, "op": "describe"})).unwrap();
+            assert_eq!(desc["adapter"], "glm-5.4");
+            assert_eq!(desc["recurrent"], false);
+            assert_eq!(desc["layers"], 106);
+            assert_eq!(desc["physical_layers"], 78);
+            assert_eq!(desc["loop_cycles"], 2);
+            assert_eq!(desc["attention"], "mla");
+            assert_eq!(desc["kv_latent_width"], 576);
+            assert_eq!(desc["sparse_indexer"], true);
+
+            let segments: Vec<_> = (0..106u64)
+                .map(|i| json!({"layer": i, "value": false, "heads": 1, "width": 576, "positions": 82}))
+                .collect();
+            glm_5_4::request(&json!({"config": cfg, "op": "segments", "positions": 82, "segments": segments})).unwrap();
+
+            let mut bad_cycles = cfg.clone();
+            bad_cycles["text_config"]["loop_cycles"] = json!(3);
+            assert!(glm_5_4::validate(&bad_cycles).is_err());
+            assert!(glm_5_4::request(&json!({"config": cfg, "op": "seed_plan", "requests": [], "capacity": 4})).is_err());
+        }
+    }
+    #[test]
     fn nemochonk_prefix_attention_and_gdp_recurrent_layout_validate_strictly() {
         let cfg = config("nemochonk-nano-95b");
         let desc = nemochonk_nano_95b::request(&json!({"config":cfg,"op":"describe"})).unwrap();
@@ -331,7 +451,7 @@ mod tests {
     }
     #[test]
     fn small_adapters_reject_all_other_models_and_changed_architecture() {
-        let names=["gemma4-12b","gemma4-26b","qwen3-8-27b","qwen4-35b-a3b","gemma4-e2b","gemma4-e4b","muse-glimmer-1.5-30b","nemochonk-nano-95b","inkling-2-mini","deepseek-v3","deepseek-v3.2","deepseek-v4-flash","deepseek-v4-pro"];
+        let names=["gemma4-12b","gemma4-26b","qwen3-8-27b","qwen4-35b-a3b","gemma4-e2b","gemma4-e4b","muse-glimmer-1.5-30b","nemochonk-nano-95b","inkling-2-mini","deepseek-v3","deepseek-v3.2","deepseek-v4-flash","deepseek-v4-pro","minimax-m3.1-flash","minimax-m4","glm-5.3-flash","glm-5.4"];
         for (target,validate) in [("gemma4-e2b",gemma4_e2b::validate as fn(&Value)->anyhow::Result<()>),("gemma4-e4b",gemma4_e4b::validate)] {
             for name in names { assert_eq!(validate(&config(name)).is_ok(),name==target,"{target} admitted {name}"); }
             for key in ["num_kv_shared_layers","hidden_size_per_layer_input","sliding_window","num_key_value_heads"] {
@@ -402,6 +522,7 @@ mod tests {
             ("qwen3-8-27b", qwen3_8_27b::request as fn(&Value) -> anyhow::Result<Value>),
             ("qwen4-35b-a3b", qwen4_35b_a3b::request),
             ("nemochonk-nano-95b", nemochonk_nano_95b::request),
+            ("glm-5.3-flash", glm_5_3_flash::request),
         ] {
             let cfg = config(name);
             let rows = json!([[false, 0, 3], [true, 0, 1], [true, 40, 2]]);
@@ -419,6 +540,9 @@ mod tests {
             ("deepseek-v3.2", deepseek_v3_2::request),
             ("deepseek-v4-flash", deepseek_v4_flash::request),
             ("deepseek-v4-pro", deepseek_v4_pro::request),
+            ("minimax-m3.1-flash", minimax_m3_1_flash::request),
+            ("minimax-m4", minimax_m4::request),
+            ("glm-5.4", glm_5_4::request),
         ] {
             assert!(request(&json!({"config": config(name), "op": "seed_plan", "requests": [], "capacity": 4})).is_err());
         }

@@ -418,6 +418,22 @@ fn dialect_raw_triggers() -> Vec<&'static str> {
                     }
                 }
             }
+            CallWireFormat::MiniMaxXml {
+                outer_open,
+                invoke_open,
+                ..
+            } => {
+                for t in [outer_open, invoke_open] {
+                    if !t.is_empty() && !triggers.contains(&t) {
+                        triggers.push(t);
+                    }
+                }
+            }
+            CallWireFormat::GlmArgKeyValue { open_invoke, .. } => {
+                if !open_invoke.is_empty() && !triggers.contains(&open_invoke) {
+                    triggers.push(open_invoke);
+                }
+            }
         }
     }
     triggers
@@ -807,6 +823,17 @@ mod tests {
         let held_dsml = f3.take_pending();
         assert!(held_dsml.starts_with("<｜DSML｜function_calls>"));
         assert!(held_dsml.ends_with("</｜DSML｜function_calls>"));
+
+        // Split MiniMax M3.1/M4 trigger holds markup cleanly without leaking.
+        let mut f4 = TriggerFilter::new();
+        assert_eq!(f4.push("Calling ]<]minimax"), "Calling ");
+        assert_eq!(
+            f4.push("[>[<tool_call>]<]minimax[>[<invoke name=\"aimee_cli\">]<]minimax[>[<command>index find]<]minimax[>[</command>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>"),
+            ""
+        );
+        let held_mm = f4.take_pending();
+        assert!(held_mm.starts_with("]<]minimax[>[<tool_call>"));
+        assert!(held_mm.ends_with("]<]minimax[>[</tool_call>"));
     }
 
     #[test]

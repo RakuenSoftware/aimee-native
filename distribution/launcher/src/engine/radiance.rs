@@ -1175,6 +1175,10 @@ mod tests {
         assert!(SUPPORTED_MODELS.contains(&"deepseek-v3.2"));
         assert!(SUPPORTED_MODELS.contains(&"deepseek-v4-flash"));
         assert!(SUPPORTED_MODELS.contains(&"deepseek-v4-pro"));
+        assert!(SUPPORTED_MODELS.contains(&"minimax-m3.1-flash"));
+        assert!(SUPPORTED_MODELS.contains(&"minimax-m4"));
+        assert!(SUPPORTED_MODELS.contains(&"glm-5.3-flash"));
+        assert!(SUPPORTED_MODELS.contains(&"glm-5.4"));
 
         let (url, mock) = spawn_mock_radiance();
         let http = Client::new();
@@ -1190,6 +1194,10 @@ mod tests {
             "deepseek-v3.2",
             "deepseek-v4-flash",
             "deepseek-v4-pro",
+            "minimax-m3.1-flash",
+            "minimax-m4",
+            "glm-5.3-flash",
+            "glm-5.4",
         ] {
             let id = sync_bank_with_radiance(&http, &url, &state, model, &p)
                 .unwrap()
@@ -1207,7 +1215,7 @@ mod tests {
             }
         }
         let prepares = &mock.lock().unwrap().prepares;
-        assert_eq!(prepares.len(), 7);
+        assert_eq!(prepares.len(), 11);
         for (idx, id) in ids.iter().enumerate() {
             assert_eq!(&prepares[idx], id);
         }

@@ -16,6 +16,7 @@ ALL_MODELS = (
     'gemma4-e2b', 'gemma4-e4b', 'gemma4-12b', 'gemma4-26b',
     'qwen3-8-27b', 'qwen4-35b-a3b', 'muse-glimmer-1.5-30b', 'nemochonk-nano-95b',
     'inkling-2-mini', 'deepseek-v3', 'deepseek-v3.2', 'deepseek-v4-flash', 'deepseek-v4-pro',
+    'minimax-m3.1-flash', 'minimax-m4', 'glm-5.3-flash', 'glm-5.4',
 )
 
 

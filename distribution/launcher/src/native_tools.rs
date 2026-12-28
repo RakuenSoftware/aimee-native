@@ -306,6 +306,8 @@ pub enum ModelToolDialect {
     MistralTekken,
     Inkling2,
     DeepSeekDsml,
+    MiniMaxXml,
+    GlmXml,
     GenericJson,
 }
 
@@ -350,6 +352,26 @@ pub enum CallWireFormat {
         parse_prefix: &'static str,
         suffix: &'static str,
         args_field: &'static str,
+    },
+    /// MiniMax M3.1 / M4 namespaced XML invocation
+    /// (`]<]minimax[>[<tool_call> ... ]<]minimax[>[<invoke name="aimee_cli">]<]minimax[>[<command>...`).
+    MiniMaxXml {
+        id_prefix: &'static str,
+        header_title: &'static str,
+        syntax_hint: &'static str,
+        ns: &'static str,
+        outer_open: &'static str,
+        outer_close: &'static str,
+        invoke_open: &'static str,
+        invoke_close: &'static str,
+    },
+    /// GLM-5 XML `<tool_call>aimee_cli<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`.
+    GlmArgKeyValue {
+        id_prefix: &'static str,
+        header_title: &'static str,
+        syntax_hint: &'static str,
+        open_invoke: &'static str,
+        close_tag: &'static str,
     },
 }
 
@@ -489,6 +511,41 @@ pub const DIALECT_SPECS: &[DialectSpec] = &[
         },
     },
     DialectSpec {
+        kind: ModelToolDialect::MiniMaxXml,
+        policy_keys: &["minimax", "minimax_m3_1", "minimax_m4"],
+        match_tokens: &["minimax"],
+        stop_token: Some("]<]minimax[>[</tool_call>"),
+        grammar_trigger: "]<]minimax[>[<tool_call>",
+        response_wrap: ("<response>", "</response>"),
+        think_tags: &[("<mm:think>", "</mm:think>"), ("<think>", "</think>")],
+        wire: CallWireFormat::MiniMaxXml {
+            id_prefix: "call_minimax",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli`:\n",
+            ns: "]<]minimax[>[",
+            outer_open: "]<]minimax[>[<tool_call>",
+            outer_close: "]<]minimax[>[</tool_call>",
+            invoke_open: "]<]minimax[>[<invoke name=\"aimee_cli\">",
+            invoke_close: "]<]minimax[>[</invoke>",
+        },
+    },
+    DialectSpec {
+        kind: ModelToolDialect::GlmXml,
+        policy_keys: &["glm5", "glm5_3", "glm5_4"],
+        match_tokens: &["glm-5", "glm5", "glm_loop", "glm_5"],
+        stop_token: Some("</tool_call>"),
+        grammar_trigger: "<tool_call>",
+        response_wrap: ("<tool_response>", "</tool_response>"),
+        think_tags: &[("<think>", "</think>")],
+        wire: CallWireFormat::GlmArgKeyValue {
+            id_prefix: "call_glm",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli`:\n",
+            open_invoke: "<tool_call>aimee_cli",
+            close_tag: "</tool_call>",
+        },
+    },
+    DialectSpec {
         kind: ModelToolDialect::QwenXml,
         policy_keys: &["qwen4", "qwen3_8"],
         match_tokens: &["qwen"],
@@ -593,6 +650,36 @@ impl DialectSpec {
                     "{render_prefix}{{\"name\":\"aimee_cli\",\"{args_field}\":{{\"command\":\"{command}\",\"args\":{args_json}}}}}{suffix}"
                 )
             }
+            CallWireFormat::MiniMaxXml {
+                ns,
+                outer_open,
+                outer_close,
+                invoke_open,
+                invoke_close,
+                ..
+            } => {
+                let sep = if multiline { "\n" } else { "" };
+                let items_xml = serde_json::from_str::<Vec<String>>(args_json)
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|item| format!("{ns}<item>{item}{ns}</item>"))
+                            .collect::<String>()
+                    })
+                    .unwrap_or_else(|_| args_json.to_string());
+                format!(
+                    "{outer_open}{sep}{invoke_open}{ns}<command>{command}{ns}</command>{ns}<args>{items_xml}{ns}</args>{invoke_close}{sep}{outer_close}"
+                )
+            }
+            CallWireFormat::GlmArgKeyValue {
+                open_invoke,
+                close_tag,
+                ..
+            } => {
+                format!(
+                    "{open_invoke}<arg_key>command</arg_key><arg_value>{command}</arg_value><arg_key>args</arg_key><arg_value>{args_json}</arg_value>{close_tag}"
+                )
+            }
         }
     }
 
@@ -633,10 +720,25 @@ impl DialectSpec {
                 header_title,
                 syntax_hint,
                 ..
+            }
+            | CallWireFormat::GlmArgKeyValue {
+                header_title,
+                syntax_hint,
+                ..
             } => {
                 out.push_str(header_title);
                 out.push_str(syntax_hint);
                 out.push_str(&self.render_call("CMD", "[\"ARG\"]", false));
+                out.push('\n');
+            }
+            CallWireFormat::MiniMaxXml {
+                header_title,
+                syntax_hint,
+                ..
+            } => {
+                out.push_str(header_title);
+                out.push_str(syntax_hint);
+                out.push_str(&self.render_call("CMD", "[\"ARG\"]", true));
                 out.push('\n');
             }
         }
@@ -795,6 +897,77 @@ impl DialectSpec {
                             id: format!("{id_prefix}_{}", *seq),
                             command: command.trim().to_string(),
                             args: parse_args_field(payload.get("args")),
+                        });
+                        *seq += 1;
+                    }
+                }
+            }
+            CallWireFormat::MiniMaxXml {
+                id_prefix,
+                ns,
+                invoke_open,
+                invoke_close,
+                ..
+            } => {
+                let mut rest = content;
+                while let Some(start) = rest.find(invoke_open) {
+                    let after = &rest[start + invoke_open.len()..];
+                    let Some(end) = after.find(invoke_close) else {
+                        break;
+                    };
+                    let block = &after[..end];
+                    rest = &after[end + invoke_close.len()..];
+                    let cmd_open = format!("{ns}<command>");
+                    let cmd_close = format!("{ns}</command>");
+                    if let Some(command) =
+                        extract_tagged_param(block, &cmd_open, "", &cmd_close, "", false)
+                    {
+                        let args_open = format!("{ns}<args>");
+                        let args_close = format!("{ns}</args>");
+                        let args_raw =
+                            extract_tagged_param(block, &args_open, "", &args_close, "", false);
+                        let args = args_raw
+                            .as_deref()
+                            .map(|raw| parse_minimax_xml_args(raw, ns))
+                            .unwrap_or_default();
+                        calls.push(ParsedCliCall {
+                            id: format!("{id_prefix}_{}", *seq),
+                            command: command.trim().to_string(),
+                            args,
+                        });
+                        *seq += 1;
+                    }
+                }
+            }
+            CallWireFormat::GlmArgKeyValue {
+                id_prefix,
+                open_invoke,
+                close_tag,
+                ..
+            } => {
+                let mut rest = content;
+                while let Some(start) = rest.find(open_invoke) {
+                    let after = &rest[start + open_invoke.len()..];
+                    let (block, next_rest) = if let Some(end) = after.find(close_tag) {
+                        (&after[..end], &after[end + close_tag.len()..])
+                    } else if after.contains("<arg_key>") && after.contains("</arg_value>") {
+                        (after, "")
+                    } else {
+                        break;
+                    };
+                    rest = next_rest;
+                    let pairs = extract_glm_arg_pairs(block);
+                    if let Some((_, command)) = pairs.iter().find(|(k, _)| k == "command") {
+                        let args_raw = pairs.iter().find(|(k, _)| k == "args").map(|(_, v)| v.as_str());
+                        let args = args_raw
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .map(|v| parse_args_field(Some(&v)))
+                            .or_else(|| args_raw.filter(|s| !s.is_empty()).map(|s| vec![s.to_string()]))
+                            .unwrap_or_default();
+                        calls.push(ParsedCliCall {
+                            id: format!("{id_prefix}_{}", *seq),
+                            command: command.trim().to_string(),
+                            args,
                         });
                         *seq += 1;
                     }
@@ -961,6 +1134,53 @@ fn extract_tagged_param(
     }
     let end = after.find(close)?;
     Some(after[..end].trim().to_string())
+}
+
+fn parse_minimax_xml_args(raw: &str, ns: &str) -> Vec<String> {
+    let item_open = format!("{ns}<item>");
+    let item_close = format!("{ns}</item>");
+    if raw.contains(&item_open) {
+        let mut out = Vec::new();
+        let mut rest = raw;
+        while let Some(s) = rest.find(&item_open) {
+            let after = &rest[s + item_open.len()..];
+            let Some(e) = after.find(&item_close) else {
+                break;
+            };
+            out.push(after[..e].trim().to_string());
+            rest = &after[e + item_close.len()..];
+        }
+        return out;
+    }
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .map(|v| parse_args_field(Some(&v)))
+        .or_else(|| (!raw.is_empty()).then(|| vec![raw.to_string()]))
+        .unwrap_or_default()
+}
+
+fn extract_glm_arg_pairs(block: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut rest = block;
+    while let Some(ks) = rest.find("<arg_key>") {
+        let after_ks = &rest[ks + "<arg_key>".len()..];
+        let Some(ke) = after_ks.find("</arg_key>") else {
+            break;
+        };
+        let key = after_ks[..ke].trim().to_string();
+        let after_ke = &after_ks[ke + "</arg_key>".len()..];
+        let Some(vs) = after_ke.find("<arg_value>") else {
+            break;
+        };
+        let after_vs = &after_ke[vs + "<arg_value>".len()..];
+        let Some(ve) = after_vs.find("</arg_value>") else {
+            break;
+        };
+        let val = after_vs[..ve].trim().to_string();
+        pairs.push((key, val));
+        rest = &after_vs[ve + "</arg_value>".len()..];
+    }
+    pairs
 }
 
 fn extract_balanced_json_object(s: &str) -> Option<(&str, usize)> {
@@ -1961,6 +2181,70 @@ mod tests {
         assert_eq!(
             ModelToolDialect::DeepSeekDsml.wrap_tool_response("{\"ok\":true}"),
             "<function_results>\n{\"ok\":true}\n</function_results>"
+        );
+
+        // MiniMax M3.1-Flash & M4 dialect detection, rendering, XML <item> + JSON arg parsing,
+        // stop-stripped parsing, <mm:think> stripping, and <response> wrapping.
+        for name in [
+            "MiniMaxAI/MiniMax-M3.1-Flash",
+            "MiniMaxAI/MiniMax-M4",
+            "minimax-m3.1-flash",
+            "minimax-m4",
+        ] {
+            assert_eq!(detect_dialect(name), ModelToolDialect::MiniMaxXml);
+        }
+        let mm = render_tool_bank_for_model("minimax-m4", &bank);
+        assert!(mm.contains("]<]minimax[>[<tool_call>"));
+        assert!(mm.contains("]<]minimax[>[<invoke name=\"aimee_cli\">"));
+        assert!(mm.contains("]<]minimax[>[<command>index span]<]minimax[>[</command>"));
+        assert!(mm.contains("]<]minimax[>[<item>"));
+
+        let mut mm_body = json!({"model": "minimax-m4"});
+        attach_triggered_grammar("minimax-m4", &bank, &mut mm_body);
+        assert_eq!(mm_body["aimee_native_grammar"]["trigger"], "]<]minimax[>[<tool_call>");
+
+        let mm_raw = "<mm:think>find def</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"aimee_cli\">]<]minimax[>[<command>index span]<]minimax[>[</command>]<]minimax[>[<args>]<]minimax[>[<item>src/lib.rs]<]minimax[>[</item>]<]minimax[>[<item>1]<]minimax[>[</item>]<]minimax[>[<item>40]<]minimax[>[</item>]<]minimax[>[</args>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+        let mm_calls = parse_raw_native_cli_calls(mm_raw);
+        assert_eq!(mm_calls.len(), 1);
+        assert_eq!(mm_calls[0].command, "index span");
+        assert_eq!(mm_calls[0].args, vec!["src/lib.rs", "1", "40"]);
+        assert_eq!(strip_completed_think("<mm:think>reason</mm:think>answer"), "answer");
+        assert_eq!(
+            ModelToolDialect::MiniMaxXml.wrap_tool_response("{\"ok\":true}"),
+            "<response>{\"ok\":true}</response>"
+        );
+
+        // GLM-5.3-Flash & GLM-5.4 dialect detection, rendering, <arg_key>/<arg_value> parsing,
+        // stop-stripped parsing, and <tool_response> wrapping (without colliding with QwenXml).
+        for name in [
+            "zai-org/GLM-5.3-Flash",
+            "zai-org/GLM-5.4",
+            "glm-5.3-flash",
+            "glm-5.4",
+        ] {
+            assert_eq!(detect_dialect(name), ModelToolDialect::GlmXml);
+        }
+        let glm = render_tool_bank_for_model("glm-5.4", &bank);
+        assert!(glm.contains("<tool_call>aimee_cli<arg_key>command</arg_key><arg_value>index span</arg_value>"));
+
+        let mut glm_body = json!({"model": "glm-5.4"});
+        attach_triggered_grammar("glm-5.4", &bank, &mut glm_body);
+        assert_eq!(glm_body["aimee_native_grammar"]["trigger"], "<tool_call>");
+
+        let glm_raw = "<think>check code</think><tool_call>aimee_cli<arg_key>command</arg_key><arg_value>index span</arg_value><arg_key>args</arg_key><arg_value>[\"a.rs\",\"10\",\"20\"]</arg_value></tool_call>";
+        let glm_calls = parse_raw_native_cli_calls(glm_raw);
+        assert_eq!(glm_calls.len(), 1);
+        assert_eq!(glm_calls[0].command, "index span");
+        assert_eq!(glm_calls[0].args, vec!["a.rs", "10", "20"]);
+
+        let glm_stopped = "<tool_call>aimee_cli<arg_key>command</arg_key><arg_value>memory search</arg_value><arg_key>args</arg_key><arg_value>[\"glm\"]</arg_value>";
+        let glm_scalls = parse_raw_native_cli_calls(glm_stopped);
+        assert_eq!(glm_scalls.len(), 1);
+        assert_eq!(glm_scalls[0].command, "memory search");
+        assert_eq!(glm_scalls[0].args, vec!["glm"]);
+        assert_eq!(
+            ModelToolDialect::GlmXml.wrap_tool_response("{\"ok\":true}"),
+            "<tool_response>{\"ok\":true}</tool_response>"
         );
     }
 

@@ -45,7 +45,7 @@ flowchart LR
 
 ## Supported engines and models
 
-**Thirteen** supported models run across **eight** inference engines through one
+**Seventeen** supported models run across **eight** inference engines through one
 Rust `InferenceEngine` interface (`distribution/launcher/src/engine/`) and one
 Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
@@ -75,12 +75,16 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 | DeepSeek-V3.2 | `deepseek-v3.2` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v3-2` (source build) |
 | DeepSeek-V4 Flash | `deepseek-v4-flash` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v4-flash` (source build) |
 | DeepSeek-V4 Pro | `deepseek-v4-pro` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v4-pro` (source build) |
+| MiniMax-M3.1-Flash | `minimax-m3.1-flash` | `MiniMaxXml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-minimax-m3-1-flash` (source build) |
+| MiniMax-M4 | `minimax-m4` | `MiniMaxXml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-minimax-m4` (source build) |
+| GLM-5.3-Flash | `glm-5.3-flash` | `GlmXml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-glm-5-3-flash` (source build) |
+| GLM-5.4 | `glm-5.4` | `GlmXml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-glm-5-4` (source build) |
 
 ## Authority boundary
 
 | This repository | Aimee |
 |---|---|
-| Multi-engine launcher, model plugins, and 7 model tool dialects | Authentication, enrollment, and revocation |
+| Multi-engine launcher, model plugins, and 9 model tool dialects | Authentication, enrollment, and revocation |
 | Local native-bank preparation, static Slot 0+1 caches, and ephemeral Slot 2 tail | Authoritative memory storage, revisions, and lifecycle |
 | In-runtime `[R]`/`[W]` CLI tool loop and `GET /v1/native/telemetry` | Source selection (`POST /v1/native/primitive`) and tool catalog (`POST /v1/native/tools`) |
 | Async `:8001` conversation capture (`--ingest-conversations`) | Command execution (`POST /v1/commands/*`), transcripts (`POST /v1/sessions/record_transcript`), and writes (`POST /v1/memory/store`) |

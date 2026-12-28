@@ -15,6 +15,10 @@ MODELS = {
     'deepseek-v3.2': 'aimee_deepseek_v3_2',
     'deepseek-v4-flash': 'aimee_deepseek_v4_flash',
     'deepseek-v4-pro': 'aimee_deepseek_v4_pro',
+    'minimax-m3.1-flash': 'aimee_minimax_m3_1_flash',
+    'minimax-m4': 'aimee_minimax_m4',
+    'glm-5.3-flash': 'aimee_glm_5_3_flash',
+    'glm-5.4': 'aimee_glm_5_4',
 }
 
 COMMON_MODULES = (

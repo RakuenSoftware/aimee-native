@@ -28,6 +28,7 @@ class DedicatedAdapterTests(unittest.TestCase):
             "gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b",
             "qwen3-8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b",
             "inkling-2-mini", "deepseek-v3", "deepseek-v3.2", "deepseek-v4-flash", "deepseek-v4-pro",
+            "minimax-m3.1-flash", "minimax-m4", "glm-5.3-flash", "glm-5.4",
         )
         for name in names:
             self.assertEqual(self.adapter(name).description["adapter"], name)
@@ -41,6 +42,7 @@ class DedicatedAdapterTests(unittest.TestCase):
             "gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b",
             "qwen3-8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b",
             "inkling-2-mini", "deepseek-v3", "deepseek-v3.2", "deepseek-v4-flash", "deepseek-v4-pro",
+            "minimax-m3.1-flash", "minimax-m4", "glm-5.3-flash", "glm-5.4",
         ):
             adapter = self.adapter(name)
             original = torch.tensor([0, 1, 20, 0])
@@ -74,7 +76,7 @@ class DedicatedAdapterTests(unittest.TestCase):
                     adapter.call("memory_profile",**dict(fields,profile=altered))
 
     def test_qwen_private_seed_plan_handles_preemption_and_rejects_slot_aliasing(self):
-        for name in ("qwen3-8-27b", "qwen4-35b-a3b", "nemochonk-nano-95b"):
+        for name in ("qwen3-8-27b", "qwen4-35b-a3b", "nemochonk-nano-95b", "glm-5.3-flash"):
             adapter=self.adapter(name)
             rows=[[False,0,3],[True,0,1],[True,40,2]]
             self.assertTrue(adapter.call("seed_needed",requests=rows))

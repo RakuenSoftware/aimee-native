@@ -29,6 +29,10 @@ SUPPORTED_MODELS = {
     'deepseek-v3.2': ('aimee_deepseek_v3_2', 'aimee_deepseek_v3_2_adapter'),
     'deepseek-v4-flash': ('aimee_deepseek_v4_flash', 'aimee_deepseek_v4_flash_adapter'),
     'deepseek-v4-pro': ('aimee_deepseek_v4_pro', 'aimee_deepseek_v4_pro_adapter'),
+    'minimax-m3.1-flash': ('aimee_minimax_m3_1_flash', 'aimee_minimax_m3_1_flash_adapter'),
+    'minimax-m4': ('aimee_minimax_m4', 'aimee_minimax_m4_adapter'),
+    'glm-5.3-flash': ('aimee_glm_5_3_flash', 'aimee_glm_5_3_flash_adapter'),
+    'glm-5.4': ('aimee_glm_5_4', 'aimee_glm_5_4_adapter'),
 }
 
 

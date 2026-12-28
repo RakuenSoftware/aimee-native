@@ -54,9 +54,12 @@ class EngineRegistryTests(unittest.TestCase):
         self.assertIn('serve-radiance', enrolled_subcommands())
         self.assertIn('serve-smoothinfer', enrolled_subcommands())
         self.assertIn('serve-llamacpp', enrolled_subcommands())
-        self.assertEqual(len(SUPPORTED_MODELS), 13)
+        self.assertEqual(len(SUPPORTED_MODELS), 17)
         self.assertIn('inkling-2-mini', SUPPORTED_MODELS)
-        for model in ('deepseek-v3', 'deepseek-v3.2', 'deepseek-v4-flash', 'deepseek-v4-pro'):
+        for model in (
+            'deepseek-v3', 'deepseek-v3.2', 'deepseek-v4-flash', 'deepseek-v4-pro',
+            'minimax-m3.1-flash', 'minimax-m4', 'glm-5.3-flash', 'glm-5.4',
+        ):
             self.assertIn(model, SUPPORTED_MODELS)
 
     def test_prefix_cache_engines_build_commands_for_all_supported_models(self):

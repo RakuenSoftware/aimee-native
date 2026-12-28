@@ -1,6 +1,6 @@
 # Supported inference engines and models
 
-**Eight** supported models run across **seven** inference engines through one
+**Seventeen** supported models run across **eight** inference engines through one
 Rust `InferenceEngine` trait (`distribution/launcher/src/engine/`) and one
 Python `EngineClient` registry (`aimee_native_runtime.engines`).
 
@@ -62,6 +62,10 @@ flowchart TB
 | DeepSeek-V3.2 | `deepseek-v3.2` | MLA + DSA Lightning Indexer MoE (61 layers, top-2048 sparse) | `DeepSeekDsml` | `aimee-deepseek-v3-2` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
 | DeepSeek-V4 Flash | `deepseek-v4-flash` | MLA + DSA + HC MoE (43 layers, 256 experts, top-1024 sparse) | `DeepSeekDsml` | `aimee-deepseek-v4-flash` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
 | DeepSeek-V4 Pro | `deepseek-v4-pro` | MLA + DSA + HC MoE (61 layers, 384 experts, top-1024 sparse) | `DeepSeekDsml` | `aimee-deepseek-v4-pro` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| MiniMax-M3.1-Flash | `minimax-m3.1-flash` | Block-sparse GQA MoE (60 layers, 128 experts, partial RoPE 0.5) | `MiniMaxXml` | `aimee-minimax-m3-1-flash` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| MiniMax-M4 | `minimax-m4` | MSA2 block-sparse GQA MoE (68 layers, 384 experts, partial RoPE 0.25) | `MiniMaxXml` | `aimee-minimax-m4` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| GLM-5.3-Flash | `glm-5.3-flash` | Hybrid KDA linear + sparse NoPE MLA MoE (45 layers: 34 KDA + 11 MLA, 288 experts) | `GlmXml` | `aimee-glm-5-3-flash` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| GLM-5.4 | `glm-5.4` | Looped MLA + DSA MoE (78 physical / 106 logical layers, 256 experts) | `GlmXml` | `aimee-glm-5-4` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
 
 See the [multi-engine RTX 5080 validation report](validation/multi-engine-rtx5080-20261220.md)
 for exact timings, offload flags, and upstream engine boundaries (such as
