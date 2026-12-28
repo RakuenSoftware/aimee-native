@@ -163,7 +163,7 @@ flowchart LR
 Gating prefetch on `project`, `workspace`, or `cwd` avoids sending unscoped
 index calls that Aimee would reject with HTTP **502**.
 
-## Seven supported model tool dialects
+## Nine supported model tool dialects
 
 `detect_dialect` selects the rendering, raw-output parser, grammar trigger,
 stop token, and thought-block pruner from the model ID:
@@ -176,6 +176,8 @@ stop token, and thought-block pruner from the model ID:
 | **`MistralTekken`** | `*nemochonk*`, `*mistral*`, `*tekken*` | `[TOOL_CALLS]aimee_cli[ARGS]{"command":"CMD","args":[...]}` | `[TOOL_CALLS]` | `</s>` | `[THINK]...[/THINK]` |
 | **`Inkling2`** | `*inkling*` | `<\|message_model\|>aimee_cli<\|content_invoke_tool_json\|>{"name":"aimee_cli","args":{"command":"CMD","args":[...]}}<\|end_message\|>` | `<\|content_invoke_tool_json\|>` | `<\|end_message\|>` | `<\|message_model\|><\|content_thinking\|>...<\|end_message\|>` and `<\|content_thinking\|>...<\|end_message\|>` |
 | **`DeepSeekDsml`** | `*deepseek*` | `<｜DSML｜function_calls><｜DSML｜invoke name="aimee_cli"><｜DSML｜parameter name="command" string="true">CMD</｜DSML｜parameter><｜DSML｜parameter name="args" string="false">[...]</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>` | `<｜DSML｜function_calls>` | `</｜DSML｜function_calls>` | `<think>...</think>` |
+| **`MiniMaxXml`** | `*minimax*` | `]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name="aimee_cli">]<]minimax[>[<command>CMD]<]minimax[>[</command>]<]minimax[>[<args>]<]minimax[>[<item>ARG]<]minimax[>[</item>]<]minimax[>[</args>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>` | `]<]minimax[>[<tool_call>` | `]<]minimax[>[</tool_call>` | `<mm:think>...</mm:think>` and `<think>...</think>` |
+| **`GlmXml`** | `*glm-5*`, `*glm5*`, `*glm_5*` | `<tool_call>aimee_cli<arg_key>command</arg_key><arg_value>CMD</arg_value><arg_key>args</arg_key><arg_value>[...]</arg_value></tool_call>` | `<tool_call>` | `</tool_call>` | `<think>...</think>` |
 | **`GenericJson`** | All other model names | `{"command":"CMD","args":[...]}` | `<tool_call>` | none | `<think>...</think>` |
 
 Every raw parser tolerates stop-token-stripped outputs (for example Qwen4

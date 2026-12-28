@@ -92,6 +92,50 @@ pub enum LayerSchedule {
         index_head_dim: Option<u64>,
         index_topk: Option<u64>,
     },
+    /// Block-sparse GQA / MQA attention (e.g. MiniMax-M3.1-Flash MSA, MiniMax-M4 MSA2).
+    /// All layers hold standard GQA K/V tensors (`heads = num_key_value_heads`, `width = head_dim`).
+    SparseBlockGqa {
+        sparse_block_size: u64,
+        sparse_topk_blocks: u64,
+        sparse_index_dim: Option<u64>,
+        sparse_num_index_heads: Option<u64>,
+    },
+    /// Hybrid linear recurrent (KDA / Gated DeltaNet) + sparse NoPE MLA (e.g. GLM-5.3-Flash).
+    /// Linear layers hold recurrent conv+state; sparse MLA layers (`layer % period == period - 1`)
+    /// hold one compressed latent tensor (`value = false`, `heads = 1`, `width = kv_lora_rank + qk_rope_head_dim`).
+    LinearAndSparseMla {
+        period: u64,
+        kv_lora_rank: u64,
+        q_lora_rank: u64,
+        qk_nope_head_dim: u64,
+        qk_rope_head_dim: u64,
+        v_head_dim: u64,
+        hc_mult: u64,
+        index_n_heads: u64,
+        index_head_dim: u64,
+        index_topk: u64,
+        index_kpool: u64,
+        recurrent: RecurrentSpec,
+    },
+    /// Looped Multi-head Latent Attention + DSA (e.g. GLM-5.4):
+    /// `prelude_layers + loop_layers * loop_cycles + coda_layers` logical layers,
+    /// each caching one compressed joint MLA latent (`value = false`, `heads = 1`,
+    /// `width = kv_lora_rank + qk_rope_head_dim`).
+    LoopedMultiHeadLatent {
+        prelude_layers: u64,
+        loop_layers: u64,
+        loop_cycles: u64,
+        coda_layers: u64,
+        loop_swa_window: u64,
+        kv_lora_rank: u64,
+        q_lora_rank: u64,
+        qk_nope_head_dim: u64,
+        qk_rope_head_dim: u64,
+        v_head_dim: u64,
+        index_n_heads: u64,
+        index_head_dim: u64,
+        index_topk: u64,
+    },
 }
 
 /// Rotary position embedding contract.
@@ -133,6 +177,15 @@ pub enum RopeSpec {
         factor: f64,
         original_max_position_embeddings: u64,
     },
+    /// Partial rotary embeddings with top-level `rope_theta`, `rotary_dim`, and
+    /// `partial_rotary_factor` (e.g. MiniMax-M3.1-Flash, MiniMax-M4).
+    PartialRotary {
+        theta: f64,
+        rotary_dim: u64,
+        partial_rotary_factor: f64,
+    },
+    /// NoPE MLA (`mla_use_nope == true`, `qk_rope_head_dim == 0`, e.g. GLM-5.3-Flash).
+    MlaNoPe,
 }
 
 /// Mixture-of-Experts validation constraints.
@@ -146,8 +199,15 @@ pub enum MoeSpec {
     ExpertsOnly { num_experts: u64 },
     /// Config must set `moe.num_experts == n` (Mistral `params.json`) or top-level `num_experts == n`.
     NestedMoe { num_experts: u64 },
-    /// Config must set `n_routed_experts`, `num_experts_per_tok`, and `n_shared_experts` (e.g. Inkling 2 Mini).
+    /// Config must set `n_routed_experts`, `num_experts_per_tok`, and `n_shared_experts` (e.g. Inkling 2 Mini, DeepSeek, GLM-5).
     RoutedMoe {
+        num_experts: u64,
+        num_experts_per_tok: u64,
+        num_shared_experts: u64,
+    },
+    /// Config must set `num_local_experts` (or `n_routed_experts`), `num_experts_per_tok`,
+    /// and `n_shared_experts` (e.g. MiniMax-M3.1-Flash, MiniMax-M4).
+    LocalRoutedMoe {
         num_experts: u64,
         num_experts_per_tok: u64,
         num_shared_experts: u64,
@@ -216,7 +276,10 @@ impl ModelSpec {
             | LayerSchedule::LinearAndFull { period, .. } => period as usize,
             LayerSchedule::HybridPattern { .. }
             | LayerSchedule::LoopedSlidingAndFull { .. }
-            | LayerSchedule::MultiHeadLatent { .. } => {
+            | LayerSchedule::MultiHeadLatent { .. }
+            | LayerSchedule::SparseBlockGqa { .. }
+            | LayerSchedule::LinearAndSparseMla { .. }
+            | LayerSchedule::LoopedMultiHeadLatent { .. } => {
                 return None;
             }
         };
@@ -240,7 +303,10 @@ impl ModelSpec {
     pub fn validate(&self, config: &Value) -> Result<()> {
         let c = config.get("text_config").unwrap_or(config);
         let allow_mistral_params = matches!(self.schedule, LayerSchedule::HybridPattern { .. });
-        if let Some(model_type) = c["model_type"].as_str() {
+        if let Some(model_type) = c["model_type"]
+            .as_str()
+            .or_else(|| config["model_type"].as_str())
+        {
             ensure!(
                 self.model_types.contains(&model_type),
                 "wrong model for {}",
@@ -253,7 +319,12 @@ impl ModelSpec {
                 self.id
             );
         }
-        let is_mla = matches!(self.schedule, LayerSchedule::MultiHeadLatent { .. });
+        let is_mla = matches!(
+            self.schedule,
+            LayerSchedule::MultiHeadLatent { .. }
+                | LayerSchedule::LinearAndSparseMla { .. }
+                | LayerSchedule::LoopedMultiHeadLatent { .. }
+        );
         for (hf_key, mistral_key, expected) in [
             ("num_hidden_layers", "n_layers", self.num_hidden_layers),
             ("hidden_size", "dim", self.hidden_size),
@@ -297,6 +368,30 @@ impl ModelSpec {
                 ensure!(
                     c["n_routed_experts"].as_u64() == Some(num_experts),
                     "{}: n_routed_experts mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["num_experts_per_tok"].as_u64() == Some(num_experts_per_tok),
+                    "{}: num_experts_per_tok mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["n_shared_experts"].as_u64() == Some(num_shared_experts),
+                    "{}: n_shared_experts mismatch",
+                    self.id
+                );
+            }
+            MoeSpec::LocalRoutedMoe {
+                num_experts,
+                num_experts_per_tok,
+                num_shared_experts,
+            } => {
+                let actual_experts = c["num_local_experts"]
+                    .as_u64()
+                    .or_else(|| c["n_routed_experts"].as_u64());
+                ensure!(
+                    actual_experts == Some(num_experts),
+                    "{}: num_local_experts mismatch",
                     self.id
                 );
                 ensure!(
@@ -571,6 +666,126 @@ impl ModelSpec {
                     _ => anyhow::bail!("{}: incomplete DSA indexer spec", self.id),
                 }
             }
+            LayerSchedule::SparseBlockGqa {
+                sparse_block_size,
+                sparse_topk_blocks,
+                sparse_index_dim,
+                sparse_num_index_heads,
+            } => {
+                let sac = &c["sparse_attention_config"];
+                ensure!(
+                    sac["use_sparse_attention"] == true
+                        && sac["sparse_block_size"].as_u64() == Some(sparse_block_size)
+                        && sac["sparse_topk_blocks"].as_u64() == Some(sparse_topk_blocks),
+                    "{}: sparse_attention_config mismatch",
+                    self.id
+                );
+                if let Some(expected) = sparse_index_dim {
+                    ensure!(
+                        sac["sparse_index_dim"].as_u64() == Some(expected),
+                        "{}: sparse_index_dim mismatch",
+                        self.id
+                    );
+                }
+                if let Some(expected) = sparse_num_index_heads {
+                    ensure!(
+                        sac["sparse_num_index_heads"].as_u64() == Some(expected),
+                        "{}: sparse_num_index_heads mismatch",
+                        self.id
+                    );
+                }
+            }
+            LayerSchedule::LinearAndSparseMla {
+                period,
+                kv_lora_rank,
+                q_lora_rank,
+                qk_nope_head_dim,
+                qk_rope_head_dim,
+                v_head_dim,
+                hc_mult,
+                index_n_heads,
+                index_head_dim,
+                index_topk,
+                index_kpool,
+                recurrent,
+            } => {
+                let types = c["layer_types"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("{}: missing layer_types", self.id))?;
+                ensure!(
+                    types.len() as u64 == self.num_hidden_layers,
+                    "{}: layer_types length mismatch",
+                    self.id
+                );
+                for (i, kind) in types.iter().enumerate() {
+                    let expected = if (i as u64) % period == period - 1 {
+                        "deepseek_sparse_attention"
+                    } else {
+                        "linear_attention"
+                    };
+                    ensure!(kind == expected, "{}: layer {i} mismatch", self.id);
+                }
+                let lac = &c["linear_attn_config"];
+                ensure!(
+                    lac["num_heads"].as_u64() == Some(recurrent.linear_num_key_heads)
+                        && lac["head_dim"].as_u64() == Some(recurrent.linear_key_head_dim)
+                        && lac["short_conv_kernel_size"].as_u64()
+                            == Some(recurrent.linear_conv_kernel_dim),
+                    "{}: linear_attn_config mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["kv_lora_rank"].as_u64() == Some(kv_lora_rank)
+                        && c["q_lora_rank"].as_u64() == Some(q_lora_rank)
+                        && c["qk_nope_head_dim"].as_u64() == Some(qk_nope_head_dim)
+                        && c["qk_rope_head_dim"].as_u64() == Some(qk_rope_head_dim)
+                        && c["v_head_dim"].as_u64() == Some(v_head_dim)
+                        && c["hc_mult"].as_u64() == Some(hc_mult)
+                        && c["index_n_heads"].as_u64() == Some(index_n_heads)
+                        && c["index_head_dim"].as_u64() == Some(index_head_dim)
+                        && c["index_topk"].as_u64() == Some(index_topk)
+                        && c["index_kpool"].as_u64() == Some(index_kpool),
+                    "{}: hybrid MLA/DSA geometry mismatch",
+                    self.id
+                );
+            }
+            LayerSchedule::LoopedMultiHeadLatent {
+                prelude_layers,
+                loop_layers,
+                loop_cycles,
+                coda_layers,
+                loop_swa_window,
+                kv_lora_rank,
+                q_lora_rank,
+                qk_nope_head_dim,
+                qk_rope_head_dim,
+                v_head_dim,
+                index_n_heads,
+                index_head_dim,
+                index_topk,
+            } => {
+                ensure!(
+                    c["loop_prelude_layers"].as_u64() == Some(prelude_layers)
+                        && c["loop_layers"].as_u64() == Some(loop_layers)
+                        && c["loop_cycles"].as_u64() == Some(loop_cycles)
+                        && c["loop_coda_layers"].as_u64() == Some(coda_layers)
+                        && c["loop_swa_window"].as_u64() == Some(loop_swa_window),
+                    "{}: loop transformer layout mismatch",
+                    self.id
+                );
+                ensure!(
+                    c["kv_lora_rank"].as_u64() == Some(kv_lora_rank)
+                        && c["q_lora_rank"].as_u64() == Some(q_lora_rank)
+                        && c["qk_nope_head_dim"].as_u64() == Some(qk_nope_head_dim)
+                        && c["qk_rope_head_dim"].as_u64() == Some(qk_rope_head_dim)
+                        && c["v_head_dim"].as_u64() == Some(v_head_dim)
+                        && c["index_n_heads"].as_u64() == Some(index_n_heads)
+                        && c["index_head_dim"].as_u64() == Some(index_head_dim)
+                        && c["index_topk"].as_u64() == Some(index_topk),
+                    "{}: looped MLA/DSA geometry mismatch",
+                    self.id
+                );
+            }
         }
 
         match self.rope {
@@ -692,6 +907,32 @@ impl ModelSpec {
                     self.id
                 );
             }
+            RopeSpec::PartialRotary {
+                theta,
+                rotary_dim,
+                partial_rotary_factor,
+            } => {
+                let actual_theta = c["rope_theta"]
+                    .as_f64()
+                    .or_else(|| c["rope_parameters"]["rope_theta"].as_f64());
+                let actual_factor = c["partial_rotary_factor"]
+                    .as_f64()
+                    .or_else(|| c["rope_parameters"]["partial_rotary_factor"].as_f64());
+                ensure!(
+                    actual_theta == Some(theta)
+                        && c["rotary_dim"].as_u64() == Some(rotary_dim)
+                        && actual_factor == Some(partial_rotary_factor),
+                    "{}: partial rotary position implementation mismatch",
+                    self.id
+                );
+            }
+            RopeSpec::MlaNoPe => {
+                ensure!(
+                    c["mla_use_nope"] == true && c["qk_rope_head_dim"].as_u64() == Some(0),
+                    "{}: MLA NoPE position implementation mismatch",
+                    self.id
+                );
+            }
         }
         Ok(())
     }
@@ -704,6 +945,13 @@ impl ModelSpec {
                 num_passes,
                 ..
             } => core_start + (core_end - core_start) * num_passes + (self.num_hidden_layers - core_end),
+            LayerSchedule::LoopedMultiHeadLatent {
+                prelude_layers,
+                loop_layers,
+                loop_cycles,
+                coda_layers,
+                ..
+            } => prelude_layers + loop_layers * loop_cycles + coda_layers,
             _ => self.num_hidden_layers,
         }
     }
@@ -711,7 +959,9 @@ impl ModelSpec {
     fn is_recurrent(&self) -> bool {
         matches!(
             self.schedule,
-            LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
+            LayerSchedule::LinearAndFull { .. }
+                | LayerSchedule::HybridPattern { .. }
+                | LayerSchedule::LinearAndSparseMla { .. }
         )
     }
 
@@ -746,6 +996,39 @@ impl ModelSpec {
             desc["attention"] = json!("mla");
             desc["kv_latent_width"] = json!(kv_lora_rank + qk_rope_head_dim);
             desc["sparse_indexer"] = json!(index_topk.is_some());
+        }
+        if let LayerSchedule::SparseBlockGqa {
+            sparse_block_size,
+            sparse_topk_blocks,
+            ..
+        } = self.schedule
+        {
+            desc["attention"] = json!("sparse_block_gqa");
+            desc["sparse_block_size"] = json!(sparse_block_size);
+            desc["sparse_topk_blocks"] = json!(sparse_topk_blocks);
+        }
+        if let LayerSchedule::LinearAndSparseMla {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            ..
+        } = self.schedule
+        {
+            desc["attention"] = json!("mla");
+            desc["kv_latent_width"] = json!(kv_lora_rank + qk_rope_head_dim);
+            desc["sparse_indexer"] = json!(true);
+        }
+        if let LayerSchedule::LoopedMultiHeadLatent {
+            loop_cycles,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            ..
+        } = self.schedule
+        {
+            desc["physical_layers"] = json!(self.num_hidden_layers);
+            desc["loop_cycles"] = json!(loop_cycles);
+            desc["attention"] = json!("mla");
+            desc["kv_latent_width"] = json!(kv_lora_rank + qk_rope_head_dim);
+            desc["sparse_indexer"] = json!(true);
         }
         if let Some(sources) = self.kv_source_layers() {
             desc["kv_source_layers"] = json!(sources);
@@ -787,9 +1070,9 @@ impl ModelSpec {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("missing segments"))?;
         let expected_segments = match self.schedule {
-            LayerSchedule::SlidingAndFull { .. } | LayerSchedule::SlidingAndFullUniform { .. } => {
-                (self.num_hidden_layers as usize) * 2
-            }
+            LayerSchedule::SlidingAndFull { .. }
+            | LayerSchedule::SlidingAndFullUniform { .. }
+            | LayerSchedule::SparseBlockGqa { .. } => (self.num_hidden_layers as usize) * 2,
             LayerSchedule::LoopedSlidingAndFull { .. } => (self.logical_layers() as usize) * 2,
             LayerSchedule::LinearAndFull { period, .. } => {
                 ((self.num_hidden_layers / period) as usize) * 2
@@ -798,6 +1081,10 @@ impl ModelSpec {
                 pattern.bytes().filter(|&b| b == b'*').count() * 2
             }
             LayerSchedule::MultiHeadLatent { .. } => self.num_hidden_layers as usize,
+            LayerSchedule::LinearAndSparseMla { period, .. } => {
+                (self.num_hidden_layers / period) as usize
+            }
+            LayerSchedule::LoopedMultiHeadLatent { .. } => self.logical_layers() as usize,
         };
         let max_layer = self.logical_layers();
         ensure!(segments.len() == expected_segments, "incomplete {} memory", self.id);
@@ -836,7 +1123,8 @@ impl ModelSpec {
                     (heads, width)
                 }
                 LayerSchedule::SlidingAndFullUniform { .. }
-                | LayerSchedule::LoopedSlidingAndFull { .. } => {
+                | LayerSchedule::LoopedSlidingAndFull { .. }
+                | LayerSchedule::SparseBlockGqa { .. } => {
                     (self.num_key_value_heads, self.head_dim)
                 }
                 LayerSchedule::LinearAndFull { period, .. } => {
@@ -854,7 +1142,22 @@ impl ModelSpec {
                     kv_lora_rank,
                     qk_rope_head_dim,
                     ..
+                }
+                | LayerSchedule::LoopedMultiHeadLatent {
+                    kv_lora_rank,
+                    qk_rope_head_dim,
+                    ..
                 } => {
+                    ensure!(!value, "MLA caches a single joint compressed latent per layer");
+                    (1, kv_lora_rank + qk_rope_head_dim)
+                }
+                LayerSchedule::LinearAndSparseMla {
+                    period,
+                    kv_lora_rank,
+                    qk_rope_head_dim,
+                    ..
+                } => {
+                    ensure!(layer % period == period - 1, "invalid sparse MLA layer");
                     ensure!(!value, "MLA caches a single joint compressed latent per layer");
                     (1, kv_lora_rank + qk_rope_head_dim)
                 }
@@ -1066,7 +1369,10 @@ impl ModelSpec {
                 _ => anyhow::bail!("unsupported {} operation", self.id),
             },
             Some("recurrent_layout") => match self.schedule {
-                LayerSchedule::LinearAndFull { period, recurrent } => {
+                LayerSchedule::LinearAndFull { period, recurrent }
+                | LayerSchedule::LinearAndSparseMla {
+                    period, recurrent, ..
+                } => {
                     let linear_layers =
                         (self.num_hidden_layers - self.num_hidden_layers / period) as usize;
                     self.handle_recurrent_layout(
@@ -1087,22 +1393,8 @@ impl ModelSpec {
                 }
                 _ => anyhow::bail!("unsupported {} operation", self.id),
             },
-            Some("seed_needed")
-                if matches!(
-                    self.schedule,
-                    LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
-                ) =>
-            {
-                Self::handle_seed_needed(input)
-            }
-            Some("seed_plan")
-                if matches!(
-                    self.schedule,
-                    LayerSchedule::LinearAndFull { .. } | LayerSchedule::HybridPattern { .. }
-                ) =>
-            {
-                Self::handle_seed_plan(input)
-            }
+            Some("seed_needed") if self.is_recurrent() => Self::handle_seed_needed(input),
+            Some("seed_plan") if self.is_recurrent() => Self::handle_seed_plan(input),
             _ => anyhow::bail!("unsupported {} operation", self.id),
         }
     }
@@ -1134,6 +1426,18 @@ pub const QWEN_PREFIX: PrefixProtocol = PrefixProtocol::ClosedSystemPrefix {
 pub const DEEPSEEK_PREFIX: PrefixProtocol = PrefixProtocol::ClosedSystemPrefix {
     start: "<｜begin▁of▁sentence｜>",
     end: "\n\n",
+};
+
+/// Standard MiniMax M3.1 / M4 closed system-prefix markers (`]~!b[]~b]system\n...[e~[\n`).
+pub const MINIMAX_PREFIX: PrefixProtocol = PrefixProtocol::ClosedSystemPrefix {
+    start: "]~!b[]~b]system\n",
+    end: "[e~[\n",
+};
+
+/// Standard GLM-5 closed system-prefix markers (`[gMASK]<sop><|system|>\n...\n`).
+pub const GLM_PREFIX: PrefixProtocol = PrefixProtocol::ClosedSystemPrefix {
+    start: "[gMASK]<sop><|system|>\n",
+    end: "\n",
 };
 
 /// Base Gated DeltaNet recurrent spec inherited by Qwen hybrid models.

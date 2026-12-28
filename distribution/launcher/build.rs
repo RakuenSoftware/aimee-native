@@ -195,6 +195,8 @@ fn dialect_variant(name: &str) -> &'static str {
         "mistral_tekken" => "crate::native_tools::ModelToolDialect::MistralTekken",
         "inkling2" => "crate::native_tools::ModelToolDialect::Inkling2",
         "deepseek_dsml" => "crate::native_tools::ModelToolDialect::DeepSeekDsml",
+        "minimax_xml" => "crate::native_tools::ModelToolDialect::MiniMaxXml",
+        "glm_xml" => "crate::native_tools::ModelToolDialect::GlmXml",
         "generic_json" => "crate::native_tools::ModelToolDialect::GenericJson",
         other => panic!("models.json: unknown dialect '{other}'"),
     }

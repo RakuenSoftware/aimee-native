@@ -127,10 +127,11 @@ class CliTests(unittest.TestCase):
                 'gemma4-e2b','gemma4-e4b','gemma4-12b','gemma4-26b',
                 'qwen3-8-27b','qwen4-35b-a3b','muse-glimmer-1.5-30b','nemochonk-nano-95b',
                 'inkling-2-mini','deepseek-v3','deepseek-v3.2','deepseek-v4-flash','deepseek-v4-pro',
+                'minimax-m3.1-flash','minimax-m4','glm-5.3-flash','glm-5.4',
             ):
                 cfg={'adapter':adapter,'model':'/models/'+adapter,'library':'/lib/native.so',
                      'catalog':'/memory/catalog.json','recipient':'fixture','host_memory_budget':1024}
-                if adapter.startswith(('qwen', 'nemochonk')):
+                if adapter.startswith(('qwen', 'nemochonk', 'glm-5.3')):
                     cfg.update({'enable_hybrid_native':True,'model_revision':'a'*40})
                 path.write_text(json.dumps(cfg))
                 args,_=command(path)

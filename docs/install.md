@@ -449,6 +449,10 @@ with its own isolated Python namespace and bound `libaimee_native.so`:
 | DeepSeek-V3.2 | `aimee-deepseek-v3-2` | MLA + DSA Lightning Indexer MoE (61 layers, top-2048 sparse) |
 | DeepSeek-V4 Flash | `aimee-deepseek-v4-flash` | MLA + DSA + HC MoE (43 layers, 256 experts, top-1024 sparse) |
 | DeepSeek-V4 Pro | `aimee-deepseek-v4-pro` | MLA + DSA + HC MoE (61 layers, 384 experts, top-1024 sparse) |
+| MiniMax-M3.1-Flash | `aimee-minimax-m3-1-flash` | Block-sparse GQA MoE (60 layers, 128 experts, partial RoPE 0.5) |
+| MiniMax-M4 | `aimee-minimax-m4` | MSA2 block-sparse GQA MoE (68 layers, 384 experts, partial RoPE 0.25) |
+| GLM-5.3-Flash | `aimee-glm-5-3-flash` | Hybrid KDA linear + sparse NoPE MLA MoE (45 layers: 34 KDA + 11 MLA, 288 experts) |
+| GLM-5.4 | `aimee-glm-5-4` | Looped MLA + DSA MoE (78 physical / 106 logical layers, 256 experts) |
 
 ### 3. Install the wheels and verify the environment
 
