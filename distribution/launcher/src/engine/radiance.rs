@@ -1171,6 +1171,10 @@ mod tests {
         assert!(SUPPORTED_MODELS.contains(&"muse-glimmer-1.5-30b"));
         assert!(SUPPORTED_MODELS.contains(&"nemochonk-nano-95b"));
         assert!(SUPPORTED_MODELS.contains(&"inkling-2-mini"));
+        assert!(SUPPORTED_MODELS.contains(&"deepseek-v3"));
+        assert!(SUPPORTED_MODELS.contains(&"deepseek-v3.2"));
+        assert!(SUPPORTED_MODELS.contains(&"deepseek-v4-flash"));
+        assert!(SUPPORTED_MODELS.contains(&"deepseek-v4-pro"));
 
         let (url, mock) = spawn_mock_radiance();
         let http = Client::new();
@@ -1178,7 +1182,15 @@ mod tests {
         let p = sample_primitive("1");
 
         let mut ids = Vec::new();
-        for model in ["muse-glimmer-1.5-30b", "nemochonk-nano-95b", "inkling-2-mini"] {
+        for model in [
+            "muse-glimmer-1.5-30b",
+            "nemochonk-nano-95b",
+            "inkling-2-mini",
+            "deepseek-v3",
+            "deepseek-v3.2",
+            "deepseek-v4-flash",
+            "deepseek-v4-pro",
+        ] {
             let id = sync_bank_with_radiance(&http, &url, &state, model, &p)
                 .unwrap()
                 .unwrap();
@@ -1189,13 +1201,16 @@ mod tests {
             assert_eq!(id, id_again);
             ids.push(id);
         }
-        assert_ne!(ids[0], ids[1]);
-        assert_ne!(ids[1], ids[2]);
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j]);
+            }
+        }
         let prepares = &mock.lock().unwrap().prepares;
-        assert_eq!(prepares.len(), 3);
-        assert_eq!(prepares[0], ids[0]);
-        assert_eq!(prepares[1], ids[1]);
-        assert_eq!(prepares[2], ids[2]);
+        assert_eq!(prepares.len(), 7);
+        for (idx, id) in ids.iter().enumerate() {
+            assert_eq!(&prepares[idx], id);
+        }
     }
 
     #[test]

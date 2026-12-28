@@ -28,6 +28,10 @@ class SharedLayoutTests(unittest.TestCase):
                 ('muse-glimmer-1.5-30b', 'aimee_muse_glimmer_1_5_30b'),
                 ('nemochonk-nano-95b', 'aimee_nemochonk_nano_95b'),
                 ('inkling-2-mini', 'aimee_inkling_2_mini'),
+                ('deepseek-v3', 'aimee_deepseek_v3'),
+                ('deepseek-v3.2', 'aimee_deepseek_v3_2'),
+                ('deepseek-v4-flash', 'aimee_deepseek_v4_flash'),
+                ('deepseek-v4-pro', 'aimee_deepseek_v4_pro'),
             ]:
                 plugin = root / package
                 write_binding(plugin)

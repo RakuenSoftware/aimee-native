@@ -41,6 +41,8 @@ class FinalizationTests(unittest.TestCase):
                 'aimee_gemma4_26b', 'aimee_qwen3_8_27b', 'aimee_qwen4_35b_a3b',
                 'aimee_muse_glimmer_1_5_30b', 'aimee_nemochonk_nano_95b',
                 'aimee_inkling_2_mini',
+                'aimee_deepseek_v3', 'aimee_deepseek_v3_2',
+                'aimee_deepseek_v4_flash', 'aimee_deepseek_v4_pro',
                 'aimee_native_runtime',
             )
             for package in packages:
