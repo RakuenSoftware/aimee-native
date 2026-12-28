@@ -25,6 +25,10 @@ SUPPORTED_MODELS = {
     'muse-glimmer-1.5-30b': ('aimee_muse_glimmer_1_5_30b', 'aimee_muse_glimmer_1_5_30b_adapter'),
     'nemochonk-nano-95b': ('aimee_nemochonk_nano_95b', 'aimee_nemochonk_nano_95b_adapter'),
     'inkling-2-mini': ('aimee_inkling_2_mini', 'aimee_inkling_2_mini_adapter'),
+    'deepseek-v3': ('aimee_deepseek_v3', 'aimee_deepseek_v3_adapter'),
+    'deepseek-v3.2': ('aimee_deepseek_v3_2', 'aimee_deepseek_v3_2_adapter'),
+    'deepseek-v4-flash': ('aimee_deepseek_v4_flash', 'aimee_deepseek_v4_flash_adapter'),
+    'deepseek-v4-pro': ('aimee_deepseek_v4_pro', 'aimee_deepseek_v4_pro_adapter'),
 }
 
 

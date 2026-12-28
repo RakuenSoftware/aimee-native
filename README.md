@@ -45,7 +45,7 @@ flowchart LR
 
 ## Supported engines and models
 
-**Nine** supported models run across **eight** inference engines through one
+**Thirteen** supported models run across **eight** inference engines through one
 Rust `InferenceEngine` interface (`distribution/launcher/src/engine/`) and one
 Python `EngineClient` registry (`aimee_native_runtime.engines`):
 
@@ -71,6 +71,10 @@ Python `EngineClient` registry (`aimee_native_runtime.engines`):
 | Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | `MuseAtem` | Validated on Radiance **2.11.0+**, `llama.cpp` | `aimee-muse-glimmer-1-5-30b` (source build) |
 | NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | `MistralTekken` | Validated on Radiance **2.11.0+**, `llama.cpp`, Basalt, Strata | `aimee-nemochonk-nano-95b` (source build) |
 | Inkling 2 Mini | `inkling-2-mini` | `Inkling2` | Supported via Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-inkling-2-mini` (source build) |
+| DeepSeek-V3 / V3.1 / R1 | `deepseek-v3` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v3` (source build) |
+| DeepSeek-V3.2 | `deepseek-v3.2` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v3-2` (source build) |
+| DeepSeek-V4 Flash | `deepseek-v4-flash` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v4-flash` (source build) |
+| DeepSeek-V4 Pro | `deepseek-v4-pro` | `DeepSeekDsml` | Supported via Smoothinfer, Radiance, `llama.cpp`, SGLang, Basalt, Strata | `aimee-deepseek-v4-pro` (source build) |
 
 ## Authority boundary
 

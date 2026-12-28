@@ -305,13 +305,14 @@ pub enum ModelToolDialect {
     MuseAtem,
     MistralTekken,
     Inkling2,
+    DeepSeekDsml,
     GenericJson,
 }
 
 /// Wire format describing how a model family renders and emits `aimee_cli` calls.
 #[derive(Clone, Copy, Debug)]
 pub enum CallWireFormat {
-    /// Tagged XML/ATEM-style invocation with named `command` and `args` parameters.
+    /// Tagged XML/ATEM/DSML-style invocation with named `command` and `args` parameters.
     TaggedParams {
         id_prefix: &'static str,
         header_title: &'static str,
@@ -325,6 +326,9 @@ pub enum CallWireFormat {
         param_suffix: &'static str,
         param_close: &'static str,
         allow_hermes_json: bool,
+        /// When true, emits DeepSeek DSML `string="true"` / `string="false"` parameter
+        /// attributes and accepts optional attributes before `>` when parsing.
+        typed_string_attr: bool,
     },
     /// Prefixed JSON-object invocation (with optional unquoted `command:`/`args:` keys).
     PrefixedJson {
@@ -418,6 +422,7 @@ pub const DIALECT_SPECS: &[DialectSpec] = &[
             param_suffix: "\">",
             param_close: "</atem:parameter>",
             allow_hermes_json: false,
+            typed_string_attr: false,
         },
     },
     DialectSpec {
@@ -460,6 +465,30 @@ pub const DIALECT_SPECS: &[DialectSpec] = &[
         },
     },
     DialectSpec {
+        kind: ModelToolDialect::DeepSeekDsml,
+        policy_keys: &["deepseek", "deepseek_v3", "deepseek_v3_2", "deepseek_v4"],
+        match_tokens: &["deepseek"],
+        stop_token: Some("</｜DSML｜function_calls>"),
+        grammar_trigger: "<｜DSML｜function_calls>",
+        response_wrap: ("<function_results>\n", "\n</function_results>"),
+        think_tags: &[("<think>", "</think>")],
+        wire: CallWireFormat::TaggedParams {
+            id_prefix: "call_dsml",
+            header_title: "# Aimee Native CLI Tool\n",
+            syntax_hint: "Invoke Aimee commands via `aimee_cli` using DSML:\n",
+            schema_preamble: None,
+            outer_open: "<｜DSML｜function_calls>",
+            outer_close: "</｜DSML｜function_calls>",
+            invoke_open: "<｜DSML｜invoke name=\"aimee_cli\">",
+            invoke_close: "</｜DSML｜invoke>",
+            param_prefix: "<｜DSML｜parameter name=\"",
+            param_suffix: "\"",
+            param_close: "</｜DSML｜parameter>",
+            allow_hermes_json: false,
+            typed_string_attr: true,
+        },
+    },
+    DialectSpec {
         kind: ModelToolDialect::QwenXml,
         policy_keys: &["qwen4", "qwen3_8"],
         match_tokens: &["qwen"],
@@ -480,6 +509,7 @@ pub const DIALECT_SPECS: &[DialectSpec] = &[
             param_suffix: ">",
             param_close: "</parameter>",
             allow_hermes_json: true,
+            typed_string_attr: false,
         },
     },
     DialectSpec {
@@ -527,12 +557,19 @@ impl DialectSpec {
                 param_prefix,
                 param_suffix,
                 param_close,
+                typed_string_attr,
                 ..
             } => {
                 let sep = if multiline { "\n" } else { "" };
-                format!(
-                    "{outer_open}{sep}{invoke_open}{sep}{param_prefix}command{param_suffix}{command}{param_close}{sep}{param_prefix}args{param_suffix}{args_json}{param_close}{sep}{invoke_close}{sep}{outer_close}"
-                )
+                if typed_string_attr {
+                    format!(
+                        "{outer_open}{sep}{invoke_open}{sep}{param_prefix}command{param_suffix} string=\"true\">{command}{param_close}{sep}{param_prefix}args{param_suffix} string=\"false\">{args_json}{param_close}{sep}{invoke_close}{sep}{outer_close}"
+                    )
+                } else {
+                    format!(
+                        "{outer_open}{sep}{invoke_open}{sep}{param_prefix}command{param_suffix}{command}{param_close}{sep}{param_prefix}args{param_suffix}{args_json}{param_close}{sep}{invoke_close}{sep}{outer_close}"
+                    )
+                }
             }
             CallWireFormat::PrefixedJson {
                 prefix,
@@ -618,11 +655,13 @@ impl DialectSpec {
                 param_suffix,
                 param_close,
                 allow_hermes_json,
+                typed_string_attr,
                 ..
             } => {
-                // Parse tagged invocations (`<function=aimee_cli>...</function>` or
-                // `<atem:invoke name="aimee_cli">...</atem:invoke>`), tolerating a
-                // stop-token-stripped outer closing tag.
+                // Parse tagged invocations (`<function=aimee_cli>...</function>`,
+                // `<atem:invoke name="aimee_cli">...</atem:invoke>`, or
+                // `<｜DSML｜invoke name="aimee_cli">...</｜DSML｜invoke>`),
+                // tolerating a stop-token-stripped outer closing tag.
                 let mut rest = content;
                 while let Some(start) = rest.find(invoke_open) {
                     let after = &rest[start + invoke_open.len()..];
@@ -631,15 +670,21 @@ impl DialectSpec {
                     };
                     let block = &after[..end];
                     rest = &after[end + invoke_close.len()..];
-                    if let Some(command) =
-                        extract_tagged_param(block, param_prefix, param_suffix, param_close, "command")
-                    {
+                    if let Some(command) = extract_tagged_param(
+                        block,
+                        param_prefix,
+                        param_suffix,
+                        param_close,
+                        "command",
+                        typed_string_attr,
+                    ) {
                         let args_raw = extract_tagged_param(
                             block,
                             param_prefix,
                             param_suffix,
                             param_close,
                             "args",
+                            typed_string_attr,
                         );
                         let args = args_raw
                             .as_deref()
@@ -905,10 +950,15 @@ fn extract_tagged_param(
     suffix: &str,
     close: &str,
     key: &str,
+    allow_tag_attrs: bool,
 ) -> Option<String> {
     let open = format!("{prefix}{key}{suffix}");
     let start = block.find(&open)?;
-    let after = &block[start + open.len()..];
+    let mut after = &block[start + open.len()..];
+    if allow_tag_attrs {
+        let gt = after.find('>')?;
+        after = &after[gt + 1..];
+    }
     let end = after.find(close)?;
     Some(after[..end].trim().to_string())
 }
@@ -1870,6 +1920,47 @@ mod tests {
         assert_eq!(
             ModelToolDialect::Inkling2.wrap_tool_response("{\"ok\":true}"),
             "<|message_tool|>aimee_cli<|content_text|>{\"ok\":true}<|end_message|>"
+        );
+
+        // DeepSeek DSML (V3 / V3.2 / V4) dialect detection, rendering, grammar trigger,
+        // stop token, tolerant attribute parsing, stop-stripped parsing, and response wrapping.
+        for name in [
+            "deepseek-ai/DeepSeek-V4-Pro",
+            "deepseek-ai/DeepSeek-V4-Flash",
+            "deepseek-ai/DeepSeek-V3.2",
+            "deepseek-v3",
+            "deepseek-v3.2",
+            "deepseek-v4-flash",
+            "deepseek-v4-pro",
+        ] {
+            assert_eq!(detect_dialect(name), ModelToolDialect::DeepSeekDsml);
+        }
+        let ds = render_tool_bank_for_model("deepseek-v4-pro", &bank);
+        assert!(ds.contains("<｜DSML｜function_calls>"));
+        assert!(ds.contains("<｜DSML｜invoke name=\"aimee_cli\">"));
+        assert!(ds.contains("<｜DSML｜parameter name=\"command\" string=\"true\">index span</｜DSML｜parameter>"));
+        assert!(ds.contains("<｜DSML｜parameter name=\"args\" string=\"false\">"));
+
+        let mut dbody = json!({"model": "deepseek-v4-pro"});
+        attach_triggered_grammar("deepseek-v4-pro", &bank, &mut dbody);
+        assert_eq!(dbody["aimee_native_grammar"]["trigger"], "<｜DSML｜function_calls>");
+
+        let dsml_raw = "<think>locate symbol</think><｜DSML｜function_calls>\n<｜DSML｜invoke name=\"aimee_cli\">\n<｜DSML｜parameter name=\"command\" string=\"true\">index span</｜DSML｜parameter>\n<｜DSML｜parameter name=\"args\" string=\"false\">[\"src/main.rs\",\"1\",\"25\"]</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+        let dcalls = parse_raw_native_cli_calls(dsml_raw);
+        assert_eq!(dcalls.len(), 1);
+        assert_eq!(dcalls[0].command, "index span");
+        assert_eq!(dcalls[0].args, vec!["src/main.rs", "1", "25"]);
+
+        // Stop-token-stripped DSML (missing closing </｜DSML｜function_calls> and optional string attr) still parses.
+        let dsml_stopped = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"aimee_cli\">\n<｜DSML｜parameter name=\"command\">memory search</｜DSML｜parameter>\n<｜DSML｜parameter name=\"args\">[\"orion\"]</｜DSML｜parameter>\n</｜DSML｜invoke>";
+        let dscalls = parse_raw_native_cli_calls(dsml_stopped);
+        assert_eq!(dscalls.len(), 1);
+        assert_eq!(dscalls[0].command, "memory search");
+        assert_eq!(dscalls[0].args, vec!["orion"]);
+
+        assert_eq!(
+            ModelToolDialect::DeepSeekDsml.wrap_tool_response("{\"ok\":true}"),
+            "<function_results>\n{\"ok\":true}\n</function_results>"
         );
     }
 

@@ -792,6 +792,21 @@ mod tests {
         let held = f2.take_pending();
         assert!(held.starts_with("<tool_call>"));
         assert!(held.ends_with("</tool_call>"));
+
+        // Split DeepSeek DSML trigger holds markup cleanly without leaking.
+        let mut f3 = TriggerFilter::new();
+        assert_eq!(f3.push("Inspecting <｜DSML"), "Inspecting ");
+        assert_eq!(
+            f3.push("｜function_calls><｜DSML｜invoke name=\"aimee_cli\">"),
+            ""
+        );
+        assert_eq!(
+            f3.push("<｜DSML｜parameter name=\"command\" string=\"true\">index find</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"),
+            ""
+        );
+        let held_dsml = f3.take_pending();
+        assert!(held_dsml.starts_with("<｜DSML｜function_calls>"));
+        assert!(held_dsml.ends_with("</｜DSML｜function_calls>"));
     }
 
     #[test]

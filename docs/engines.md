@@ -58,6 +58,10 @@ flowchart TB
 | Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b` | Sliding + full Attention (ATEM) | `MuseAtem` | `aimee-muse-glimmer-1-5-30b` (source build) | Dual RX 7900 XTX: Radiance **2.11.0+**; RTX 5080: `llama.cpp` (`b13546`) |
 | NemoChonk Nano 95B A7B | `nemochonk-nano-95b` | Hybrid MoE + linear state (Tekken v15) | `MistralTekken` | `aimee-nemochonk-nano-95b` (source build) | Dual RX 7900 XTX: Radiance **2.11.0+**; RTX 5080: `llama.cpp` (`b13546`), Basalt (`v0.10.0`), Strata CUDA 13 |
 | Inkling 2 Mini | `inkling-2-mini` | Looped MoE sliding + full Attention (24 physical / 48 logical layers) | `Inkling2` | `aimee-inkling-2-mini` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| DeepSeek-V3 / V3.1 / R1 | `deepseek-v3` | MLA MoE (61 layers, 576-dim compressed latent KV, YaRN) | `DeepSeekDsml` | `aimee-deepseek-v3` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| DeepSeek-V3.2 | `deepseek-v3.2` | MLA + DSA Lightning Indexer MoE (61 layers, top-2048 sparse) | `DeepSeekDsml` | `aimee-deepseek-v3-2` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| DeepSeek-V4 Flash | `deepseek-v4-flash` | MLA + DSA + HC MoE (43 layers, 256 experts, top-1024 sparse) | `DeepSeekDsml` | `aimee-deepseek-v4-flash` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
+| DeepSeek-V4 Pro | `deepseek-v4-pro` | MLA + DSA + HC MoE (61 layers, 384 experts, top-1024 sparse) | `DeepSeekDsml` | `aimee-deepseek-v4-pro` (source build) | Contract & CPU ABI validated; awaiting local GPU qualification |
 
 See the [multi-engine RTX 5080 validation report](validation/multi-engine-rtx5080-20261220.md)
 for exact timings, offload flags, and upstream engine boundaries (such as

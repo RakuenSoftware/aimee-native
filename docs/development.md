@@ -60,7 +60,8 @@ cargo test --locked --no-default-features
 for f in adapter-gemma4-e2b adapter-gemma4-e4b adapter-gemma4-12b \
          adapter-gemma4-26b adapter-qwen3-8-27b adapter-qwen4-35b-a3b \
          adapter-muse-glimmer-1-5-30b adapter-nemochonk-nano-95b \
-         adapter-inkling-2-mini; do
+         adapter-inkling-2-mini adapter-deepseek-v3 adapter-deepseek-v3-2 \
+         adapter-deepseek-v4-flash adapter-deepseek-v4-pro; do
   cargo check --locked --lib --no-default-features --features "vllm-client,$f"
 done
 
@@ -180,9 +181,10 @@ python3 distribution/release/build-model-plugins.py \
   --output /absolute/path/to/new-build --version 0.3.4.dev0
 ```
 
-This emits all **9** model wheels (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
+This emits all **13** model wheels (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`,
 `gemma4-26b`, `qwen3-8-27b`, `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`,
-`nemochonk-nano-95b`, `inkling-2-mini`) and `aimee-native-runtime` with `AGPL-3.0-only` metadata,
+`nemochonk-nano-95b`, `inkling-2-mini`, `deepseek-v3`, `deepseek-v3.2`,
+`deepseek-v4-flash`, `deepseek-v4-pro`) and `aimee-native-runtime` with `AGPL-3.0-only` metadata,
 independent namespaces, and dedicated Rust adapter libraries.
 
 Finalize with the reviewed `vllm-gguf-plugin` wheel and exact third-party
@@ -195,12 +197,14 @@ python3 distribution/release/finalize-model-plugins.py \
   --notices /path/to/exact-notice-bundle \
   --output /absolute/path/to/final-wheels \
   --models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b \
-           qwen4-35b-a3b muse-glimmer-1.5-30b nemochonk-nano-95b inkling-2-mini
+           qwen4-35b-a3b muse-glimmer-1.5-30b nemochonk-nano-95b inkling-2-mini \
+           deepseek-v3 deepseek-v3.2 deepseek-v4-flash deepseek-v4-pro
 
 python3 distribution/release/audit-model-plugins.py \
   --wheels /absolute/path/to/final-wheels --output /path/to/audit.json \
   --models gemma4-12b gemma4-26b qwen3-8-27b gemma4-e2b gemma4-e4b \
-           qwen4-35b-a3b muse-glimmer-1.5-30b nemochonk-nano-95b inkling-2-mini
+           qwen4-35b-a3b muse-glimmer-1.5-30b nemochonk-nano-95b inkling-2-mini \
+           deepseek-v3 deepseek-v3.2 deepseek-v4-flash deepseek-v4-pro
 ```
 
 After installing the finalized set into a fresh qualified environment and

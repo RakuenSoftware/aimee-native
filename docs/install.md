@@ -445,6 +445,10 @@ with its own isolated Python namespace and bound `libaimee_native.so`:
 | Muse Glimmer 1.5 30B | `aimee-muse-glimmer-1-5-30b` | Sliding + full NoPE Attention (52 layers) |
 | NemoChonk Nano 95B A7B | `aimee-nemochonk-nano-95b` | Hybrid MoE + GDP + sparse Attention (72 sublayers; supports `params.json` + `tekken.json`) |
 | Inkling 2 Mini | `aimee-inkling-2-mini` | Looped MoE sliding + full Attention (24 physical / 48 logical layers; 3 core passes) |
+| DeepSeek-V3 / V3.1 / R1 | `aimee-deepseek-v3` | MLA MoE (61 layers, 576-dim compressed latent KV, YaRN) |
+| DeepSeek-V3.2 | `aimee-deepseek-v3-2` | MLA + DSA Lightning Indexer MoE (61 layers, top-2048 sparse) |
+| DeepSeek-V4 Flash | `aimee-deepseek-v4-flash` | MLA + DSA + HC MoE (43 layers, 256 experts, top-1024 sparse) |
+| DeepSeek-V4 Pro | `aimee-deepseek-v4-pro` | MLA + DSA + HC MoE (61 layers, 384 experts, top-1024 sparse) |
 
 ### 3. Install the wheels and verify the environment
 
